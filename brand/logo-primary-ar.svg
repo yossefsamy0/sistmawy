@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">سيستماوي — الشعار العربي الرئيسي</title>
+  <desc id="desc">رمز وحدات متصلة بشكل حرف S بجانب الاسم العربي سيستماوي</desc>
+  <defs>
+    <style>
+      .wordmark { font-family: Tahoma, Arial, sans-serif; font-weight: 700; font-size: 128px; letter-spacing: 0; }
+      .tagline { font-family: Tahoma, Arial, sans-serif; font-weight: 400; font-size: 34px; letter-spacing: 1px; }
+    </style>
+  </defs>
+  <rect width="1200" height="360" fill="#FFFFFF"/>
+  <!-- The icon is intentionally constructed from three system modules: input, process, outcome. -->
+  <g transform="translate(70 60)">
+    <rect x="0" y="55" width="104" height="104" rx="28" fill="#17232B"/>
+    <rect x="126" y="0" width="104" height="104" rx="28" fill="#C8D463"/>
+    <rect x="126" y="165" width="104" height="104" rx="28" fill="#17232B"/>
+    <path d="M87 107 H126 M178 104 V165" fill="none" stroke="#17232B" stroke-width="20" stroke-linecap="round"/>
+    <path d="M52 107 C52 172 178 102 178 217" fill="none" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round"/>
+    <circle cx="178" cy="45" r="10" fill="#FFFFFF"/>
+  </g>
+  <g fill="#17232B" text-anchor="start">
+    <text x="1110" y="184" class="wordmark" direction="rtl" unicode-bidi="embed">سيستماوي</text>
+    <text x="1105" y="241" class="tagline" direction="rtl" unicode-bidi="embed">السيستم شغال</text>
+  </g>
+</svg>

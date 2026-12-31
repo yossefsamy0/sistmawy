@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1500 400" role="img" aria-labelledby="title">
+  <title id="title">SISTMAWY bilingual horizontal logo</title>
+  <defs><style>.ar{font-family:Tahoma,Arial,sans-serif;font-size:122px;font-weight:700}.en{font-family:Segoe UI,Arial,sans-serif;font-size:31px;font-weight:700;letter-spacing:8px}.tag{font-family:Tahoma,Arial,sans-serif;font-size:28px}</style></defs>
+  <rect width="1500" height="400" fill="#FFFFFF"/>
+  <g transform="translate(80 65)">
+    <rect x="0" y="55" width="104" height="104" rx="28" fill="#17232B"/><rect x="126" y="0" width="104" height="104" rx="28" fill="#C8D463"/><rect x="126" y="165" width="104" height="104" rx="28" fill="#17232B"/>
+    <path d="M87 107H126M178 104V165" fill="none" stroke="#17232B" stroke-width="20" stroke-linecap="round"/><path d="M52 107C52 172 178 102 178 217" fill="none" stroke="#FFF" stroke-width="18" stroke-linecap="round"/><circle cx="178" cy="45" r="10" fill="#FFF"/>
+  </g>
+  <text x="1375" y="180" class="ar" fill="#17232B" text-anchor="end" direction="rtl" unicode-bidi="embed">سيستماوي</text>
+  <text x="1375" y="228" class="en" fill="#38444B" text-anchor="end">SISTMAWY</text>
+  <path d="M405 268H1375" stroke="#DCE2E4" stroke-width="3"/>
+  <text x="1375" y="323" class="tag" fill="#38444B" text-anchor="end" direction="rtl" unicode-bidi="embed">شغل أسهل، وإدارة أذكى</text>
+</svg>
