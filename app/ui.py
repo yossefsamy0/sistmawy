@@ -2,7 +2,8 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QIcon, QPixmap
 import os
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFormLayout,
+import sys
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout,
                                QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMessageBox,
                                QPushButton, QSpinBox, QStackedWidget,
@@ -53,8 +54,11 @@ QListWidget {{ background:{WHITE}; border:none; border-radius:10px; }}
 STYLE = build_style()
 
 
+CURRENCY = "ج.م"
+
+
 def money(v):
-    return f"{v:,.0f} ج.م"
+    return f"{v:,.0f} {CURRENCY}"
 
 
 def make_table(headers):
@@ -85,6 +89,66 @@ def card(title, value):
     return f, v
 
 
+
+class SetupWizard(QDialog):
+    """First run: shop identity + owner admin account + demo choice."""
+
+    def __init__(self, conn):
+        super().__init__()
+        self.conn = conn
+        self.setWindowTitle("SISTMAWY — إعداد أول تشغيل")
+        self.setFixedSize(440, 640)
+        if os.path.exists(ICON): self.setWindowIcon(QIcon(ICON))
+        lay = QVBoxLayout(self)
+        title = QLabel("أهلًا بيك في سيستماوي")
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet(f"font-size:28px;font-weight:bold;color:{INK};")
+        sub = QLabel("دقيقة واحدة نجهز بيها محلك")
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setStyleSheet(f"color:{GRAY};")
+        form = QFormLayout()
+        self.shop_name = QLineEdit(placeholderText="مثال: محل النور للملابس")
+        self.activity = QComboBox(); self.activity.addItems(core.ACTIVITIES)
+        self.currency = QComboBox(); self.currency.addItems(core.CURRENCIES)
+        self.admin_user = QLineEdit("admin")
+        self.admin_pw = QLineEdit(placeholderText="8 حروف على الأقل")
+        self.admin_pw.setEchoMode(QLineEdit.Password)
+        self.admin_pw2 = QLineEdit(placeholderText="اكتبها تاني للتأكيد")
+        self.admin_pw2.setEchoMode(QLineEdit.Password)
+        self.demo = QCheckBox("ابدأ ببيانات تجريبية للتجربة (منتجات ومبيعات وهمية)")
+        for label, field in [("اسم المحل", self.shop_name),
+                             ("نوع النشاط", self.activity),
+                             ("العملة", self.currency),
+                             ("اسم مستخدم المدير", self.admin_user),
+                             ("كلمة مرور المدير", self.admin_pw),
+                             ("تأكيد كلمة المرور", self.admin_pw2)]:
+            form.addRow(label, field)
+        btn = QPushButton("ابدأ الشغل", objectName="primary")
+        btn.clicked.connect(self.finish_setup)
+        for w in (logo_label(96), title, sub):
+            lay.addWidget(w)
+        lay.addLayout(form)
+        lay.addWidget(self.demo)
+        lay.addWidget(btn)
+        lay.addStretch()
+
+    def finish_setup(self):
+        if self.admin_pw.text() != self.admin_pw2.text():
+            QMessageBox.warning(self, "كلمة المرور",
+                                "كلمة المرور والتأكيد مش زي بعض")
+            return
+        try:
+            core.complete_setup(
+                self.conn, self.shop_name.text(), self.activity.currentText(),
+                self.currency.currentText(), self.admin_user.text(),
+                self.admin_pw.text(), demo_data=self.demo.isChecked())
+        except Exception as e:
+            core.log_error(e, "setup wizard")
+            QMessageBox.warning(self, "راجع البيانات", core.friendly_error(e))
+            return
+        self.accept()
+
+
 class LoginDialog(QDialog):
     def __init__(self, conn):
         super().__init__()
@@ -105,7 +169,7 @@ class LoginDialog(QDialog):
         self.password.returnPressed.connect(self.try_login)
         btn = QPushButton("دخول", objectName="primary")
         btn.clicked.connect(self.try_login)
-        hint = QLabel("أول تشغيل: admin / admin123")
+        hint = QLabel("ادخل باسم المستخدم وكلمة المرور اللي عملتهم في الإعداد")
         hint.setAlignment(Qt.AlignCenter)
         hint.setStyleSheet(f"color:{GRAY};font-size:12px;")
         for w in (logo_label(110), logo, slogan, self.username, self.password, btn, hint):
@@ -330,7 +394,7 @@ class MainWindow(QMainWindow):
         self.prod_search.textChanged.connect(self.refresh_products)
         self.prod_table = make_table(
             ["المنتج", "القسم", "مقاس", "لون", "باركود", "تكلفة", "سعر", "كمية"])
-        delete = QPushButton("حذف المنتج المحدد")
+        delete = QPushButton("أرشفة المنتج المحدد")
         delete.clicked.connect(self.delete_product)
         lay.addLayout(form)
         lay.addWidget(add)
@@ -354,14 +418,22 @@ class MainWindow(QMainWindow):
                              float(self.p_cost.text() or 0), float(self.p_price.text() or 0),
                              self.p_qty.value())
         except Exception as e:
-            QMessageBox.warning(self, "خطأ", f"راجع البيانات: {e}")
+            core.log_error(e, "add product")
+            QMessageBox.warning(self, "خطأ", core.friendly_error(e))
             return
         self.refresh_products()
 
     def delete_product(self):
         row = self.prod_table.currentRow()
-        if row >= 0:
-            core.delete_product(self.conn, self.products[row]["id"])
+        if row < 0:
+            return
+        name = self.products[row]["name"]
+        answer = QMessageBox.question(
+            self, "أرشفة منتج",
+            f"أرشف «{name}»؟ هيختفي من البيع والمخزون،"
+            " وتاريخ مبيعاته هيفضل محفوظ في التقارير.")
+        if answer == QMessageBox.Yes:
+            core.archive_product(self.conn, self.products[row]["id"])
             self.refresh_products()
 
     # ---------- Inventory ----------
@@ -407,8 +479,14 @@ class MainWindow(QMainWindow):
         lay.addLayout(btns)
         lay.addWidget(QLabel("العملاء", objectName="title"))
         lay.addWidget(self.customers_table)
+        arch_c = QPushButton("أرشفة العميل المحدد")
+        arch_c.clicked.connect(lambda: self.archive_party("customers"))
+        lay.addWidget(arch_c)
         lay.addWidget(QLabel("الموردين", objectName="title"))
         lay.addWidget(self.suppliers_table)
+        arch_s = QPushButton("أرشفة المورد المحدد")
+        arch_s.clicked.connect(lambda: self.archive_party("suppliers"))
+        lay.addWidget(arch_s)
         self.refresh_parties()
         return w
 
@@ -417,6 +495,19 @@ class MainWindow(QMainWindow):
                    [[c["name"], c["phone"]] for c in core.list_parties(self.conn, "customers")])
         fill_table(self.suppliers_table,
                    [[s["name"], s["phone"]] for s in core.list_parties(self.conn, "suppliers")])
+
+    def archive_party(self, table):
+        widget = self.customers_table if table == "customers" else self.suppliers_table
+        parties = core.list_parties(self.conn, table)
+        row = widget.currentRow()
+        if row < 0 or row >= len(parties):
+            return
+        answer = QMessageBox.question(
+            self, "أرشفة", f"أرشف «{parties[row]['name']}»؟"
+            " هيختفي من القوائم وتاريخه هيفضل محفوظ.")
+        if answer == QMessageBox.Yes:
+            core.archive_party(self.conn, table, parties[row]["id"])
+            self.refresh_parties()
 
     def add_party(self, table):
         if self.party_name.text().strip():
@@ -461,7 +552,8 @@ class MainWindow(QMainWindow):
                                  float(self.buy_cost.text() or 0))],
                                self.buy_supplier.currentData())
         except Exception as e:
-            QMessageBox.warning(self, "خطأ", str(e))
+            core.log_error(e, "purchase")
+            QMessageBox.warning(self, "خطأ", core.friendly_error(e))
             return
         self.refresh_purchases()
         QMessageBox.information(self, "تم", "اتسجل الشراء وزاد المخزون")
@@ -557,15 +649,40 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "تم", "اتغيرت كلمة المرور")
 
 
+def _install_error_handler(app):
+    def hook(exc_type, exc, tb):
+        core.log_error(exc, "unhandled")
+        try:
+            QMessageBox.critical(
+                None, "حصل خطأ",
+                core.friendly_error(exc) +
+                "\n\nالبرنامج لسه شغال، وبياناتك محفوظة.")
+        except Exception:
+            pass
+    sys.excepthook = hook
+
+
 def run():
-    conn = core.init_db()
+    global CURRENCY
     app = QApplication([])
+    _install_error_handler(app)
+    try:
+        conn = core.init_db(seed=False)
+    except Exception as e:
+        core.log_error(e, "open database")
+        QMessageBox.critical(None, "قاعدة البيانات", core.friendly_error(e))
+        return
     if os.path.exists(ICON): app.setWindowIcon(QIcon(ICON))
     app.setLayoutDirection(Qt.RightToLeft)
     app.setFont(QFont("Cairo", 11))
     app.setStyleSheet(build_style(core.get_setting(conn, "theme_ink", INK), GRAY,
                                   core.get_setting(conn, "theme_bg", BG),
                                   core.get_setting(conn, "theme_accent", LIME)))
+    if core.needs_setup(conn):
+        wizard = SetupWizard(conn)
+        if wizard.exec() != QDialog.Accepted:
+            return
+    CURRENCY = core.get_setting(conn, "currency", "ج.م") or "ج.م"
     login = LoginDialog(conn)
     if login.exec() != QDialog.Accepted:
         return

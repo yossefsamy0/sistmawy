@@ -1,14 +1,67 @@
 """SISTMAWY core: SQLite database + business logic. No UI imports."""
 import hashlib
+import logging
 import os
 import secrets
 import shutil
 import sqlite3
-from datetime import date, timedelta
+import traceback
+from datetime import date, datetime, timedelta
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(BASE_DIR, "data", "sistmawy.db")
+LOG_PATH = os.path.join(BASE_DIR, "logs", "sistmawy.log")
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
+ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
+CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
+SCHEMA_VERSION = 2
+
+_logger = None
+
+
+def get_logger():
+    """File logger for errors; never raises if the log folder is unwritable."""
+    global _logger
+    if _logger is None:
+        _logger = logging.getLogger("sistmawy")
+        _logger.setLevel(logging.INFO)
+        _logger.propagate = False
+        try:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)s %(message)s"))
+            _logger.addHandler(handler)
+        except OSError:
+            _logger.addHandler(logging.NullHandler())
+    return _logger
+
+
+def log_error(exc, context=""):
+    get_logger().error("%s\n%s", context or "خطأ غير متوقع",
+                       "".join(traceback.format_exception(
+                           type(exc), exc, exc.__traceback__)))
+
+
+def friendly_error(exc):
+    """Arabic, actionable message for an exception. No codes, no tracebacks."""
+    if isinstance(exc, ValueError):
+        return str(exc)
+    if isinstance(exc, sqlite3.IntegrityError):
+        msg = str(exc).lower()
+        if "barcode" in msg:
+            return "الباركود ده مستخدم لمنتج تاني. راجع الباركود وحاول تاني."
+        if "username" in msg:
+            return "اسم المستخدم ده موجود أصلًا. اختار اسم تاني."
+        return "البيانات دي متكررة أو ناقصة. راجعها وحاول تاني."
+    if isinstance(exc, sqlite3.OperationalError):
+        return ("قاعدة البيانات مشغولة أو مش متاحة دلوقتي. "
+                "اقفل أي نسخة تانية من البرنامج وحاول تاني.")
+    if isinstance(exc, (OSError, PermissionError)):
+        return ("مش قادر أوصل لملف على الجهاز. اتأكد إن فولدر البرنامج "
+                "مش للقراءة بس وإن فيه مساحة فاضية.")
+    return ("حصل خطأ غير متوقع، والبرنامج لسه شغال. "
+            "لو اتكرر، ابعت ملف logs/sistmawy.log للدعم.")
 
 
 def connect(db_path=DB_PATH):
@@ -25,11 +78,14 @@ CREATE TABLE IF NOT EXISTS users(
  failed_attempts INTEGER DEFAULT 0, locked_until TEXT);
 CREATE TABLE IF NOT EXISTS products(
  id INTEGER PRIMARY KEY, name TEXT, category TEXT, size TEXT, color TEXT,
- barcode TEXT UNIQUE, cost REAL, price REAL, qty INTEGER, min_qty INTEGER DEFAULT 5);
+ barcode TEXT UNIQUE, cost REAL, price REAL, qty INTEGER, min_qty INTEGER DEFAULT 5,
+ archived INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS customers(
- id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT);
+ id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT,
+ archived INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS suppliers(
- id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT);
+ id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT,
+ archived INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sales(
  id INTEGER PRIMARY KEY, day TEXT, customer_id INTEGER, payment TEXT,
  total REAL, profit REAL, cashier TEXT);
@@ -68,18 +124,108 @@ def audit(conn, username, action, details=""):
     conn.commit()
 
 
-def init_db(db_path=DB_PATH, seed=True):
-    conn = connect(db_path)
+def _columns(conn, table):
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate(conn, db_path):
+    """Bring an old database to SCHEMA_VERSION without losing data.
+
+    Version is tracked with PRAGMA user_version. A database created before
+    migrations existed reports 0. Before changing an existing database we
+    copy it to backups/ next to the data folder.
+    """
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    has_tables = conn.execute(
+        "SELECT COUNT(*) c FROM sqlite_master WHERE type='table'").fetchone()["c"] > 0
+    if version >= SCHEMA_VERSION:
+        return version
+    if has_tables and db_path != ":memory:" and os.path.exists(db_path):
+        folder = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(db_path))), "backups")
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        shutil.copyfile(db_path, os.path.join(
+            folder, f"before-migration-v{version}-to-v{SCHEMA_VERSION}-{stamp}.db"))
     conn.executescript(SCHEMA)
-    if conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] == 0:
-        conn.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
-                     ("admin", hash_pw("admin123"), "مدير"))
-        conn.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
-                     ("cashier", hash_pw("1234"), "كاشير"))
-    if seed and conn.execute("SELECT COUNT(*) c FROM products").fetchone()["c"] == 0:
-        _seed(conn)
+    # v2: archiving instead of hard deletes.
+    for table in ("products", "customers", "suppliers"):
+        if "archived" not in _columns(conn, table):
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN archived INTEGER DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_products_name ON products(name)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(day)")
+    # An existing install already has users: never force the setup wizard
+    # on it or lock the owner out of their own data.
+    if conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] > 0:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES('setup_complete','1')"
+            " ON CONFLICT(key) DO NOTHING")
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.commit()
+    return SCHEMA_VERSION
+
+
+def init_db(db_path=DB_PATH, seed=True):
+    """Open (and migrate) the database.
+
+    seed=True is the legacy/demo path: default users + demo data, setup
+    marked complete. The desktop app calls init_db(seed=False) so a fresh
+    install goes through the first-run wizard instead.
+    """
+    conn = connect(db_path)
+    _migrate(conn, db_path)
+    if seed:
+        if conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] == 0:
+            conn.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                         ("admin", hash_pw("admin123"), "مدير"))
+            conn.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                         ("cashier", hash_pw("1234"), "كاشير"))
+        if conn.execute("SELECT COUNT(*) c FROM products").fetchone()["c"] == 0:
+            _seed(conn)
+        set_setting(conn, "setup_complete", "1")
     conn.commit()
     return conn
+
+
+def needs_setup(conn):
+    return get_setting(conn, "setup_complete", "") != "1"
+
+
+def complete_setup(conn, shop_name, activity, currency, admin_username,
+                   admin_password, demo_data=False):
+    """First-run wizard: shop identity + the owner's own admin account."""
+    shop_name = (shop_name or "").strip()
+    admin_username = (admin_username or "").strip()
+    if not shop_name:
+        raise ValueError("اكتب اسم المحل")
+    if activity not in ACTIVITIES:
+        raise ValueError("اختار نوع النشاط")
+    if currency not in CURRENCIES:
+        raise ValueError("اختار العملة")
+    if len(admin_username) < 3:
+        raise ValueError("اسم مستخدم المدير لازم 3 حروف على الأقل")
+    if len(admin_password or "") < 8:
+        raise ValueError("كلمة مرور المدير لازم 8 حروف على الأقل")
+    if conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] > 0:
+        raise ValueError("الإعداد الأول اتعمل قبل كده")
+    conn.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                 (admin_username, hash_pw(admin_password), "مدير"))
+    if demo_data and conn.execute(
+            "SELECT COUNT(*) c FROM products").fetchone()["c"] == 0:
+        _seed(conn)
+    elif conn.execute("SELECT COUNT(*) c FROM customers").fetchone()["c"] == 0:
+        conn.execute("INSERT INTO customers(name,phone,notes) VALUES(?,?,?)",
+                     ("عميل نقدي", "", ""))
+    for key, value in [("shop_name", shop_name), ("activity", activity),
+                       ("currency", currency), ("setup_complete", "1")]:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    conn.commit()
+    audit(conn, admin_username, "setup_complete",
+          f"{shop_name} / {activity} / demo={bool(demo_data)}")
 
 
 def _seed(conn):
@@ -183,7 +329,8 @@ def can(role, area):
 def list_products(conn, search=""):
     q = f"%{search}%"
     return [dict(r) for r in conn.execute(
-        "SELECT * FROM products WHERE name LIKE ? OR barcode LIKE ? OR category LIKE ?"
+        "SELECT * FROM products WHERE COALESCE(archived,0)=0 AND"
+        " (name LIKE ? OR barcode LIKE ? OR category LIKE ?)"
         " ORDER BY category,name", (q, q, q))]
 
 
@@ -202,13 +349,26 @@ def update_qty(conn, product_id, delta):
 
 
 def delete_product(conn, product_id):
-    conn.execute("DELETE FROM products WHERE id=?", (product_id,))
+    """Archive, never hard-delete: sales history must keep its product."""
+    archive_product(conn, product_id)
+
+
+def archive_product(conn, product_id):
+    conn.execute("UPDATE products SET archived=1 WHERE id=?", (product_id,))
+    conn.commit()
+
+
+def archive_party(conn, table, party_id):
+    if table not in ("customers", "suppliers"):
+        raise ValueError("جدول غير معروف")
+    conn.execute(f"UPDATE {table} SET archived=1 WHERE id=?", (party_id,))
     conn.commit()
 
 
 def low_stock(conn):
     return [dict(r) for r in conn.execute(
-        "SELECT * FROM products WHERE qty<=min_qty ORDER BY qty")]
+        "SELECT * FROM products WHERE COALESCE(archived,0)=0"
+        " AND qty<=min_qty ORDER BY qty")]
 
 
 def make_sale(conn, items, payment, customer_id=1, cashier="admin"):
@@ -217,8 +377,8 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin"):
     lines = []
     for pid, qty in items:
         p = conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
-        if p is None:
-            raise ValueError("منتج غير موجود")
+        if p is None or p["archived"]:
+            raise ValueError("منتج غير موجود أو مؤرشف")
         if p["qty"] < qty:
             raise ValueError(f"المخزون لا يكفي: {p['name']} المتاح {p['qty']}")
         total += p["price"] * qty
@@ -268,7 +428,10 @@ def add_party(conn, table, name, phone="", notes=""):
 
 
 def list_parties(conn, table):
-    return [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY name")]
+    if table not in ("customers", "suppliers"):
+        raise ValueError("جدول غير معروف")
+    return [dict(r) for r in conn.execute(
+        f"SELECT * FROM {table} WHERE COALESCE(archived,0)=0 ORDER BY name")]
 
 
 def dashboard(conn):
@@ -277,7 +440,8 @@ def dashboard(conn):
         "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p, COUNT(*) c"
         " FROM sales WHERE day=?", (today,)).fetchone()
     stock = conn.execute(
-        "SELECT COALESCE(SUM(qty*cost),0) v, COUNT(*) c FROM products").fetchone()
+        "SELECT COALESCE(SUM(qty*cost),0) v, COUNT(*) c FROM products"
+        " WHERE COALESCE(archived,0)=0").fetchone()
     week = []
     for i in range(6, -1, -1):
         day = (date.today() - timedelta(days=i)).isoformat()
