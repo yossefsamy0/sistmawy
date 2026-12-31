@@ -292,7 +292,10 @@ class MainWindow(QMainWindow):
         lay.addWidget(QLabel("آخر الفواتير", objectName="title"))
         t = make_table(["رقم", "اليوم", "العميل", "الدفع", "الإجمالي", "الربح"])
         fill_table(t, [[s["id"], s["day"], s["customer"] or "-", s["payment"],
-                        money(s["total"]), money(s["profit"])] for s in d["recent"]])
+                        money(s["total"]),
+                        money(s["profit"]) if (s["status"] or core.SALE_ACTIVE)
+                        != core.SALE_CANCELLED else "ملغاة"]
+                       for s in d["recent"]])
         lay.addWidget(t)
         return w
 
@@ -315,18 +318,37 @@ class MainWindow(QMainWindow):
         self.pos_customer = QComboBox()
         for c in core.list_parties(self.conn, "customers"):
             self.pos_customer.addItem(c["name"], c["id"])
+        self.pos_discount_type = QComboBox()
+        self.pos_discount_type.addItem("من غير خصم", "")
+        self.pos_discount_type.addItem("خصم نسبة %", "percent")
+        self.pos_discount_type.addItem("خصم مبلغ", "amount")
+        self.pos_discount_value = QLineEdit(placeholderText="قيمة الخصم")
         self.pos_payment = QComboBox()
         self.pos_payment.addItems(core.PAYMENT_METHODS)
-        self.pos_paid = QLineEdit(placeholderText="المدفوع (سيبه فاضي = الإجمالي بالظبط)")
+        self.pos_paid = QLineEdit(placeholderText="مدفوع الطريقة الأولى (فاضي = الباقي كله)")
+        self.pos_split = QCheckBox("دفع مقسوم (طريقة تانية)")
+        self.pos_payment2 = QComboBox()
+        self.pos_payment2.addItems(core.PAYMENT_METHODS)
+        self.pos_payment2.setCurrentIndex(1)
+        self.pos_paid2 = QLineEdit(placeholderText="مدفوع الطريقة التانية")
+        self.pos_payment2.setEnabled(False)
+        self.pos_paid2.setEnabled(False)
+        self.pos_split.toggled.connect(
+            lambda on: (self.pos_payment2.setEnabled(on),
+                        self.pos_paid2.setEnabled(on), self.refresh_cart()))
         self.pos_change = QLabel("الباقي: 0")
-        self.pos_paid.textChanged.connect(self.refresh_cart)
+        for field in (self.pos_paid, self.pos_paid2, self.pos_discount_value):
+            field.textChanged.connect(self.refresh_cart)
+        self.pos_discount_type.currentIndexChanged.connect(self.refresh_cart)
         clear = QPushButton("إفراغ الفاتورة")
         clear.clicked.connect(lambda: (self.cart.clear(), self.refresh_cart()))
         pay = QPushButton("إتمام البيع", objectName="primary")
         pay.clicked.connect(self.pos_checkout)
         for x in (self.cart_list, self.cart_total, QLabel("العميل"), self.pos_customer,
-                  QLabel("طريقة الدفع"), self.pos_payment, QLabel("المدفوع"),
-                  self.pos_paid, self.pos_change, clear, pay):
+                  QLabel("الخصم"), self.pos_discount_type, self.pos_discount_value,
+                  QLabel("طريقة الدفع"), self.pos_payment, self.pos_paid,
+                  self.pos_split, self.pos_payment2, self.pos_paid2,
+                  self.pos_change, clear, pay):
             right.addWidget(x)
         body.addLayout(left, 3)
         body.addLayout(right, 2)
@@ -349,41 +371,79 @@ class MainWindow(QMainWindow):
         self.cart[p["id"]] = self.cart.get(p["id"], 0) + 1
         self.refresh_cart()
 
+    def _cart_numbers(self):
+        """(subtotal, discount, total, payments, paid) from the POS fields."""
+        products = {p["id"]: p for p in core.list_products(self.conn)}
+        subtotal = sum(products[pid]["price"] * qty
+                       for pid, qty in self.cart.items() if pid in products)
+        try:
+            dval = float(self.pos_discount_value.text() or 0)
+        except ValueError:
+            dval = 0
+        try:
+            discount = core.calc_discount(
+                self.conn, subtotal, self.pos_discount_type.currentData(),
+                dval, self.user["role"])
+        except ValueError:
+            discount = 0
+        total = round(subtotal - discount, 2)
+        def _num(field):
+            try:
+                return float(field.text()) if field.text().strip() else None
+            except ValueError:
+                return None
+        paid2 = _num(self.pos_paid2) if self.pos_split.isChecked() else None
+        paid1 = _num(self.pos_paid)
+        if paid1 is None:
+            paid1 = max(0.0, total - (paid2 or 0))
+        payments = [(self.pos_payment.currentText(), paid1)]
+        if self.pos_split.isChecked() and paid2:
+            payments.append((self.pos_payment2.currentText(), paid2))
+        return subtotal, discount, total, payments, sum(a for _, a in payments)
+
     def refresh_cart(self):
         self.cart_list.clear()
-        total = 0
         products = {p["id"]: p for p in core.list_products(self.conn)}
         for pid, qty in self.cart.items():
             p = products[pid]
-            total += p["price"] * qty
             self.cart_list.addItem(f"{p['name']} × {qty} = {money(p['price'] * qty)}")
-        self.cart_total.setText(f"الإجمالي: {money(total)}")
+        subtotal, discount, total, _payments, paid = self._cart_numbers()
+        label = f"الإجمالي: {money(total)}"
+        if discount:
+            label += f"  (قبل الخصم {money(subtotal)}، خصم {money(discount)})"
+        self.cart_total.setText(label)
         self.cart_value = total
-        try:
-            paid = float(self.pos_paid.text()) if self.pos_paid.text().strip() else total
-        except ValueError:
-            paid = total
         change = paid - total
         self.pos_change.setText(
-            f"الباقي: {money(change)}" if change >= 0
-            else f"المتبقي على العميل: {money(-change)}")
+            f"المدفوع: {money(paid)} — الباقي: {money(change)}" if change >= 0
+            else f"المدفوع: {money(paid)} — المتبقي على العميل: {money(-change)}")
 
     def pos_checkout(self):
         if not self.cart:
             QMessageBox.information(self, "الفاتورة", "الفاتورة فاضية")
             return
         try:
-            paid = None
-            if self.pos_paid.text().strip():
-                paid = float(self.pos_paid.text())
+            dval = float(self.pos_discount_value.text() or 0)
+        except ValueError:
+            QMessageBox.warning(self, "الخصم", "قيمة الخصم لازم تكون رقم")
+            return
+        _sub, _disc, _total, payments, _paid = self._cart_numbers()
+        try:
             sale_id, total = core.make_sale(
-                self.conn, list(self.cart.items()), self.pos_payment.currentText(),
-                self.pos_customer.currentData(), self.user["username"], paid=paid)
+                self.conn, list(self.cart.items()), payments[0][0],
+                self.pos_customer.currentData(), self.user["username"],
+                payments=payments,
+                discount_type=self.pos_discount_type.currentData(),
+                discount_value=dval, role=self.user["role"])
         except ValueError as e:
             QMessageBox.warning(self, "خطأ", str(e))
             return
         self.cart.clear()
         self.pos_paid.clear()
+        self.pos_paid2.clear()
+        self.pos_discount_value.clear()
+        self.pos_discount_type.setCurrentIndex(0)
+        self.pos_split.setChecked(False)
         self.refresh_cart()
         self.refresh_pos_products()
         answer = QMessageBox.question(
@@ -611,9 +671,11 @@ class MainWindow(QMainWindow):
         r = core.reports(self.conn)
         w, lay = self.page_wrap("التقارير")
         row = QHBoxLayout()
-        for title, value in [("إجمالي المبيعات", money(r["total"])),
-                             ("إجمالي الربح", money(r["profit"])),
-                             ("عدد الفواتير", str(r["count"]))]:
+        for title, value in [("صافي المبيعات", money(r["total"])),
+                             ("إجمالي الربح الصافي", money(r["profit"])),
+                             ("عدد الفواتير", str(r["count"])),
+                             ("المرتجعات", money(r["returns_total"])),
+                             ("الخصومات", money(r["discount_total"]))]:
             c, _ = card(title, value)
             row.addWidget(c)
         lay.addLayout(row)
@@ -626,16 +688,22 @@ class MainWindow(QMainWindow):
         fill_table(t2, [[p["name"], p["q"], money(p["t"])] for p in r["top"]])
         lay.addWidget(t2)
         lay.addWidget(QLabel("سجل الفواتير", objectName="title"))
-        t3 = make_table(["رقم", "اليوم", "العميل", "الدفع", "الإجمالي", "الربح"])
+        t3 = make_table(["رقم", "اليوم", "العميل", "الدفع", "قبل الخصم",
+                         "الخصم", "الإجمالي", "مرتجع", "الحالة"])
         fill_table(t3, [[s["id"], s["day"], s["customer"] or "-", s["payment"],
-                         money(s["total"]), money(s["profit"])] for s in r["sales"]])
+                         money(s["subtotal"] or s["total"]),
+                         money(s["discount_amount"] or 0), money(s["total"]),
+                         money(s["returned_total"] or 0),
+                         s["status"] or core.SALE_ACTIVE] for s in r["sales"]])
         self.sales_table = t3
         self.sales_rows = r["sales"]
         lay.addWidget(t3)
         btns = QHBoxLayout()
         for label, fn in [("إعادة طباعة الفاتورة المحددة", self.print_sale),
                           ("معاينة قبل الطباعة", self.preview_sale),
-                          ("حفظ PDF", self.pdf_sale)]:
+                          ("حفظ PDF", self.pdf_sale),
+                          ("مرتجع من الفاتورة المحددة", self.return_sale_dialog),
+                          ("إلغاء الفاتورة المحددة", self.cancel_sale_dialog)]:
             b = QPushButton(label)
             b.clicked.connect(lambda _, f=fn: self._selected_sale(f))
             btns.addWidget(b)
@@ -648,6 +716,83 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "سجل الفواتير", "اختار فاتورة الأول")
             return
         fn(self.sales_rows[row]["id"])
+
+    def return_sale_dialog(self, sale_id):
+        if self.user["role"] != "مدير":
+            QMessageBox.warning(self, "المرتجع", "المرتجع بصلاحية المدير بس")
+            return
+        items = [i for i in core.sale_items_of(self.conn, sale_id)
+                 if i["returnable"] > 0]
+        if not items:
+            QMessageBox.information(self, "المرتجع",
+                                    "مفيش أصناف قابلة للإرجاع في الفاتورة دي")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"مرتجع من فاتورة {sale_id}")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("اختار كمية الإرجاع لكل صنف (0 = مش هيرجع)"))
+        spins = []
+        for i in items:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f"{i['name']} — اتباع {i['qty']}، "
+                                 f"قابل للإرجاع {i['returnable']}"))
+            spin = QSpinBox(minimum=0, maximum=i["returnable"])
+            spins.append((i["id"], spin))
+            row.addWidget(spin)
+            lay.addLayout(row)
+        reason = QLineEdit(placeholderText="سبب المرتجع (اختياري)")
+        lay.addWidget(reason)
+        full = QPushButton("إرجاع الفاتورة كلها")
+        full.clicked.connect(lambda: [sp.setValue(sp.maximum())
+                                      for _id, sp in spins])
+        lay.addWidget(full)
+        btns = QHBoxLayout()
+        ok = QPushButton("تنفيذ المرتجع", objectName="primary")
+        cancel = QPushButton("رجوع")
+        cancel.clicked.connect(dlg.reject)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
+        def do_return():
+            chosen = [(item_id, sp.value()) for item_id, sp in spins
+                      if sp.value() > 0]
+            if not chosen:
+                QMessageBox.information(dlg, "المرتجع", "اختار كمية الأول")
+                return
+            try:
+                _rid, refund = core.return_sale(
+                    self.conn, sale_id, chosen, self.user["username"],
+                    self.user["role"], reason.text().strip())
+            except ValueError as e:
+                QMessageBox.warning(dlg, "المرتجع", str(e))
+                return
+            dlg.accept()
+            QMessageBox.information(
+                self, "تم المرتجع",
+                f"رجع للمخزون، وقيمة المرتجع {money(refund)}")
+            self.show_page(6)
+        ok.clicked.connect(do_return)
+        dlg.exec()
+
+    def cancel_sale_dialog(self, sale_id):
+        if self.user["role"] != "مدير":
+            QMessageBox.warning(self, "إلغاء فاتورة",
+                                "إلغاء الفاتورة بصلاحية المدير بس")
+            return
+        answer = QMessageBox.question(
+            self, "إلغاء فاتورة",
+            f"تلغي فاتورة {sale_id}؟ الأصناف هترجع للمخزون،"
+            " والفاتورة هتفضل مسجلة بحالة ملغاة في التقارير والتدقيق.")
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            core.cancel_sale(self.conn, sale_id, self.user["username"],
+                             self.user["role"])
+        except ValueError as e:
+            QMessageBox.warning(self, "إلغاء فاتورة", str(e))
+            return
+        QMessageBox.information(self, "تم", "اتلغت الفاتورة ورجع المخزون")
+        self.show_page(6)
 
     # ---------- Settings ----------
     def page_settings(self):
@@ -674,6 +819,11 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.printer_combo.setCurrentIndex(idx)
         form.addRow("طابعة الفواتير (80مم)", self.printer_combo)
+        max_pct, cashier_max = core.discount_limits(self.conn)
+        self.discount_max = QLineEdit(f"{max_pct:g}")
+        form.addRow("أقصى خصم مسموح %", self.discount_max)
+        self.discount_cashier_max = QLineEdit(f"{cashier_max:g}")
+        form.addRow("أقصى خصم للكاشير %", self.discount_cashier_max)
         self.theme_ink = QLineEdit(core.get_setting(self.conn, "theme_ink", INK))
         self.theme_accent = QLineEdit(core.get_setting(self.conn, "theme_accent", LIME))
         self.theme_bg = QLineEdit(core.get_setting(self.conn, "theme_bg", BG))
@@ -718,6 +868,15 @@ class MainWindow(QMainWindow):
         core.set_setting(self.conn, "receipt_thanks", self.receipt_thanks.text().strip())
         core.set_setting(self.conn, "printer_name",
                          self.printer_combo.currentData() or "")
+        for field, key in [(self.discount_max, "discount_max_percent"),
+                           (self.discount_cashier_max,
+                            "discount_cashier_max_percent")]:
+            try:
+                value = float(field.text())
+                if 0 <= value <= 100:
+                    core.set_setting(self.conn, key, f"{value:g}")
+            except ValueError:
+                pass
         core.set_setting(self.conn, "theme_ink", self.theme_ink.text().strip())
         core.set_setting(self.conn, "theme_accent", self.theme_accent.text().strip())
         core.set_setting(self.conn, "theme_bg", self.theme_bg.text().strip())

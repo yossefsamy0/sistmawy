@@ -161,6 +161,187 @@ def test_receipt_unknown_sale_and_reprint_data():
 
 def test_migration_v2_to_v3_paid_backfilled():
     conn = fresh()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     rows = conn.execute("SELECT total, paid FROM sales").fetchall()
     assert rows and all(r["paid"] == r["total"] for r in rows)
+
+def test_discount_percent_amount_and_limits():
+    conn = fresh()
+    p = core.list_products(conn)[0]
+    sid, total = core.make_sale(conn, [(p["id"], 2)], "كاش",
+                                discount_type="percent", discount_value=10)
+    assert total == round(p["price"] * 2 * 0.9, 2)
+    d = core.receipt_data(conn, sid)
+    assert d["discount_amount"] == round(p["price"] * 2 * 0.1, 2)
+    assert "الخصم" in core.receipt_text(d) and "الخصم" in core.receipt_html(d)
+    sid2, total2 = core.make_sale(conn, [(p["id"], 1)], "كاش",
+                                  discount_type="amount", discount_value=50)
+    assert total2 == p["price"] - 50
+    # Over the overall limit (default 20%) is refused even for a manager.
+    try:
+        core.make_sale(conn, [(p["id"], 1)], "كاش",
+                       discount_type="percent", discount_value=30)
+        raise AssertionError("over-limit discount must fail")
+    except ValueError as e:
+        assert "الحد الأقصى" in str(e)
+    # Cashier limit is tighter (default 5%); raising it in settings works.
+    try:
+        core.make_sale(conn, [(p["id"], 1)], "كاش", role="كاشير",
+                       discount_type="percent", discount_value=10)
+        raise AssertionError("cashier over-limit discount must fail")
+    except ValueError as e:
+        assert "الكاشير" in str(e)
+    core.set_setting(conn, "discount_cashier_max_percent", "15")
+    core.make_sale(conn, [(p["id"], 1)], "كاش", role="كاشير",
+                   discount_type="percent", discount_value=10)
+    assert core.reports(conn)["discount_total"] > 0
+
+def test_split_payment_change_and_remaining():
+    conn = fresh()
+    p = [x for x in core.list_products(conn) if x["barcode"] == "1001"][0]
+    sid, total = core.make_sale(
+        conn, [(p["id"], 2)], "كاش",
+        payments=[("كاش", 400), ("كارت", 400)])
+    assert total == 700
+    d = core.receipt_data(conn, sid)
+    assert d["paid"] == 800 and d["change"] == 100 and d["remaining"] == 0
+    assert [(x["method"], x["amount"]) for x in d["payments"]] == \
+        [("كاش", 400), ("كارت", 300)]  # applied amounts cap at total
+    assert "دفع كارت" in core.receipt_text(d)
+    by = {x["payment"]: x["t"] for x in core.reports(conn)["by_payment"]}
+    assert by["كارت"] >= 300
+    # Underpaid split leaves a remaining balance.
+    sid2, total2 = core.make_sale(
+        conn, [(p["id"], 1)], "كاش",
+        payments=[("كاش", 100), ("محفظة", 100)])
+    d2 = core.receipt_data(conn, sid2)
+    assert d2["remaining"] == total2 - 200 and d2["change"] == 0
+    try:
+        core.make_sale(conn, [(p["id"], 1)], "كاش",
+                       payments=[("شيك", 100)])
+        raise AssertionError("unknown method must fail")
+    except ValueError:
+        pass
+
+def test_return_partial_full_restock_and_net_reports():
+    conn = fresh()
+    p = core.list_products(conn)[0]
+    qty0 = p["qty"]
+    sid, total = core.make_sale(conn, [(p["id"], 4)], "كاش",
+                                discount_type="percent", discount_value=10)
+    item = core.sale_items_of(conn, sid)[0]
+    # Cashier cannot return.
+    try:
+        core.return_sale(conn, sid, [(item["id"], 1)], role="كاشير")
+        raise AssertionError("cashier return must fail")
+    except ValueError:
+        pass
+    gross_before = core.reports(conn)["gross_total"]
+    rid, refund = core.return_sale(conn, sid, [(item["id"], 1)],
+                                   username="admin", reason="مقاس غلط")
+    assert refund == round(p["price"] * 0.9, 2)  # discount-proportional
+    stock = [x for x in core.list_products(conn) if x["id"] == p["id"]][0]["qty"]
+    assert stock == qty0 - 3
+    r = core.reports(conn)
+    assert r["gross_total"] == gross_before
+    assert r["returns_total"] == refund and r["total"] == gross_before - refund
+    # Returning more than left fails; full return of the rest works.
+    try:
+        core.return_sale(conn, sid, [(item["id"], 4)])
+        raise AssertionError("over-return must fail")
+    except ValueError:
+        pass
+    rid2, refund2 = core.return_sale(conn, sid)  # full remaining
+    assert refund2 == round(p["price"] * 3 * 0.9, 2)
+    stock = [x for x in core.list_products(conn) if x["id"] == p["id"]][0]["qty"]
+    assert stock == qty0
+    try:
+        core.return_sale(conn, sid)
+        raise AssertionError("nothing left to return")
+    except ValueError:
+        pass
+    actions = [row["action"] for row in conn.execute(
+        "SELECT action FROM audit_log WHERE action='return'")]
+    assert len(actions) == 2
+
+def test_cancel_sale_restock_audit_and_reports():
+    conn = fresh()
+    p = core.list_products(conn)[0]
+    qty0 = p["qty"]
+    sid, total = core.make_sale(conn, [(p["id"], 2)], "كاش")
+    try:
+        core.cancel_sale(conn, sid, role="كاشير")
+        raise AssertionError("cashier cancel must fail")
+    except ValueError:
+        pass
+    net_before = core.reports(conn)["total"]
+    core.cancel_sale(conn, sid, username="admin", reason="غلطة كاشير")
+    stock = [x for x in core.list_products(conn) if x["id"] == p["id"]][0]["qty"]
+    assert stock == qty0
+    r = core.reports(conn)
+    assert r["total"] == net_before - total and r["cancelled_count"] == 1
+    assert core.receipt_data(conn, sid)["status"] == core.SALE_CANCELLED
+    assert "ملغاة" in core.receipt_text(core.receipt_data(conn, sid))
+    for fn in (lambda: core.cancel_sale(conn, sid),
+               lambda: core.return_sale(conn, sid)):
+        try:
+            fn(); raise AssertionError("cancelled sale is closed")
+        except ValueError:
+            pass
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE action='cancel_sale'"
+    ).fetchone()["c"] == 1
+
+def test_migration_v3_to_v4_backfills_payments():
+    import sqlite3
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "data", "sistmawy.db")
+    os.makedirs(os.path.dirname(path))
+    old = sqlite3.connect(path)
+    old.executescript(core.SCHEMA.replace(
+        "CREATE TABLE IF NOT EXISTS sale_payments(", "CREATE TABLE IF NOT EXISTS _x("))
+    old.execute("PRAGMA user_version=3")
+    old.commit(); old.close()
+    # Build a genuine v3-shaped db by hand instead:
+    os.remove(path)
+    old = sqlite3.connect(path)
+    old.executescript("""
+    CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT UNIQUE,
+     password_hash TEXT, role TEXT, failed_attempts INTEGER DEFAULT 0, locked_until TEXT);
+    CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT, category TEXT,
+     size TEXT, color TEXT, barcode TEXT UNIQUE, cost REAL, price REAL,
+     qty INTEGER, min_qty INTEGER DEFAULT 5, archived INTEGER DEFAULT 0);
+    CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT, phone TEXT,
+     notes TEXT, archived INTEGER DEFAULT 0);
+    CREATE TABLE suppliers(id INTEGER PRIMARY KEY, name TEXT, phone TEXT,
+     notes TEXT, archived INTEGER DEFAULT 0);
+    CREATE TABLE sales(id INTEGER PRIMARY KEY, day TEXT, customer_id INTEGER,
+     payment TEXT, total REAL, profit REAL, cashier TEXT, paid REAL);
+    CREATE TABLE sale_items(id INTEGER PRIMARY KEY, sale_id INTEGER,
+     product_id INTEGER, name TEXT, qty INTEGER, price REAL, cost REAL);
+    CREATE TABLE purchases(id INTEGER PRIMARY KEY, day TEXT, supplier_id INTEGER, total REAL);
+    CREATE TABLE purchase_items(id INTEGER PRIMARY KEY, purchase_id INTEGER,
+     product_id INTEGER, name TEXT, qty INTEGER, cost REAL);
+    CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE audit_log(id INTEGER PRIMARY KEY,
+     ts TEXT DEFAULT CURRENT_TIMESTAMP, username TEXT, action TEXT, details TEXT);
+    """)
+    old.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                ("admin", core.hash_pw("admin123"), "مدير"))
+    old.execute("INSERT INTO products(name,category,size,color,barcode,cost,price,qty)"
+                " VALUES('قديم','عام','-','-','9001',10,20,7)")
+    old.execute("INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid)"
+                " VALUES('2026-12-30',1,'كاش',40,20,'admin',50)")
+    old.execute("INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost)"
+                " VALUES(1,1,'قديم',2,20,10)")
+    old.execute("PRAGMA user_version=3")
+    old.commit(); old.close()
+    conn = core.init_db(path, seed=False)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    d = core.receipt_data(conn, 1)
+    assert d["subtotal"] == 40 and d["discount_amount"] == 0
+    assert d["payments"] == [{"method": "كاش", "amount": 40}]  # change capped
+    assert d["change"] == 10 and d["status"] == core.SALE_ACTIVE
+    assert core.reports(conn)["total"] == 40
+    assert any(b.startswith("before-migration")
+               for b in os.listdir(os.path.join(folder, "backups")))

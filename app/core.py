@@ -14,7 +14,9 @@ LOG_PATH = os.path.join(BASE_DIR, "logs", "sistmawy.log")
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+SALE_ACTIVE = "مكتملة"
+SALE_CANCELLED = "ملغاة"
 
 _logger = None
 
@@ -88,10 +90,24 @@ CREATE TABLE IF NOT EXISTS suppliers(
  archived INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sales(
  id INTEGER PRIMARY KEY, day TEXT, customer_id INTEGER, payment TEXT,
- total REAL, profit REAL, cashier TEXT, paid REAL);
+ total REAL, profit REAL, cashier TEXT, paid REAL,
+ subtotal REAL, discount_type TEXT DEFAULT '', discount_value REAL DEFAULT 0,
+ discount_amount REAL DEFAULT 0, status TEXT DEFAULT 'مكتملة',
+ cancelled_by TEXT, cancelled_at TEXT, cancel_reason TEXT);
 CREATE TABLE IF NOT EXISTS sale_items(
  id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id),
- product_id INTEGER, name TEXT, qty INTEGER, price REAL, cost REAL);
+ product_id INTEGER, name TEXT, qty INTEGER, price REAL, cost REAL,
+ returned_qty INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sale_payments(
+ id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id),
+ method TEXT, amount REAL);
+CREATE TABLE IF NOT EXISTS returns(
+ id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id), day TEXT,
+ total REAL, profit REAL, username TEXT, reason TEXT);
+CREATE TABLE IF NOT EXISTS return_items(
+ id INTEGER PRIMARY KEY, return_id INTEGER REFERENCES returns(id),
+ sale_item_id INTEGER, product_id INTEGER, name TEXT, qty INTEGER,
+ price REAL, cost REAL);
 CREATE TABLE IF NOT EXISTS purchases(
  id INTEGER PRIMARY KEY, day TEXT, supplier_id INTEGER, total REAL);
 CREATE TABLE IF NOT EXISTS purchase_items(
@@ -166,6 +182,33 @@ def _migrate(conn, db_path):
     if "paid" not in _columns(conn, "sales"):
         conn.execute("ALTER TABLE sales ADD COLUMN paid REAL")
         conn.execute("UPDATE sales SET paid=total WHERE paid IS NULL")
+    # v4: discounts, split payments, returns, cancellation.
+    sales_cols = _columns(conn, "sales")
+    for col, ddl in [("subtotal", "REAL"), ("discount_type", "TEXT DEFAULT ''"),
+                     ("discount_value", "REAL DEFAULT 0"),
+                     ("discount_amount", "REAL DEFAULT 0"),
+                     ("status", "TEXT DEFAULT 'مكتملة'"),
+                     ("cancelled_by", "TEXT"), ("cancelled_at", "TEXT"),
+                     ("cancel_reason", "TEXT")]:
+        if col not in sales_cols:
+            conn.execute(f"ALTER TABLE sales ADD COLUMN {col} {ddl}")
+    conn.execute("UPDATE sales SET subtotal=total WHERE subtotal IS NULL")
+    conn.execute("UPDATE sales SET status=? WHERE status IS NULL OR status=''",
+                 (SALE_ACTIVE,))
+    conn.execute("UPDATE sales SET discount_amount=COALESCE(discount_amount,0)")
+    if "returned_qty" not in _columns(conn, "sale_items"):
+        conn.execute(
+            "ALTER TABLE sale_items ADD COLUMN returned_qty INTEGER DEFAULT 0")
+    conn.execute("UPDATE sale_items SET returned_qty=COALESCE(returned_qty,0)")
+    # Backfill one payment row per old sale, capped at the invoice total
+    # (any excess tendered was change, not revenue).
+    conn.execute(
+        "INSERT INTO sale_payments(sale_id,method,amount)"
+        " SELECT s.id, COALESCE(s.payment,'كاش'),"
+        " MIN(COALESCE(s.paid,s.total), s.total) FROM sales s"
+        " WHERE NOT EXISTS (SELECT 1 FROM sale_payments p WHERE p.sale_id=s.id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_sale ON sale_payments(sale_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_returns_sale ON returns(sale_id)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -266,12 +309,15 @@ def _seed(conn):
         day = (today - timedelta(days=days_ago)).isoformat()
         total, profit = p["price"] * qty, (p["price"] - p["cost"]) * qty
         cur = conn.execute(
-            "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid)"
-            " VALUES(?,1,?,?,?,'admin',?)", (day, pay, total, profit, total))
+            "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid,"
+            "subtotal,status) VALUES(?,1,?,?,?,'admin',?,?,?)",
+            (day, pay, total, profit, total, total, SALE_ACTIVE))
         conn.execute(
             "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost)"
             " VALUES(?,?,?,?,?,?)",
             (cur.lastrowid, pid, p["name"], qty, p["price"], p["cost"]))
+        conn.execute("INSERT INTO sale_payments(sale_id,method,amount) VALUES(?,?,?)",
+                     (cur.lastrowid, pay, total))
 
 
 MAX_FAILED = 5
@@ -321,8 +367,9 @@ def change_password(conn, username, old_password, new_password):
 # Role permissions: what each role may open/do.
 PERMISSIONS = {
     "مدير": {"dashboard", "pos", "products", "inventory", "parties",
-             "purchases", "reports", "settings"},
-    "كاشير": {"dashboard", "pos", "products", "inventory"},
+             "purchases", "reports", "settings", "discount", "returns",
+             "cancel_sale"},
+    "كاشير": {"dashboard", "pos", "products", "inventory", "discount"},
 }
 
 
@@ -375,36 +422,214 @@ def low_stock(conn):
         " AND qty<=min_qty ORDER BY qty")]
 
 
-def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None):
-    """items: [(product_id, qty)]. Deducts stock. Returns (sale_id, total)."""
-    total = profit = 0.0
+def _setting_float(conn, key, default):
+    try:
+        return float(get_setting(conn, key, str(default)) or default)
+    except ValueError:
+        return float(default)
+
+
+def discount_limits(conn):
+    """(overall max %, cashier max %) — both configurable in settings."""
+    return (_setting_float(conn, "discount_max_percent", 20),
+            _setting_float(conn, "discount_cashier_max_percent", 5))
+
+
+def calc_discount(conn, subtotal, discount_type, discount_value, role="مدير"):
+    """Validate a discount; return its amount. Raises ValueError in Arabic."""
+    if not discount_type or not discount_value:
+        return 0.0
+    if discount_type not in ("percent", "amount"):
+        raise ValueError("نوع الخصم غير معروف")
+    if discount_value < 0:
+        raise ValueError("الخصم لا يمكن أن يكون سالبًا")
+    if discount_type == "percent":
+        if discount_value > 100:
+            raise ValueError("نسبة الخصم لا يمكن أن تتجاوز 100%")
+        amount = subtotal * discount_value / 100.0
+    else:
+        amount = float(discount_value)
+    if amount > subtotal:
+        raise ValueError("الخصم أكبر من إجمالي الفاتورة")
+    pct = (amount / subtotal * 100.0) if subtotal else 0.0
+    max_pct, cashier_max = discount_limits(conn)
+    if pct > max_pct:
+        raise ValueError(
+            f"الخصم {pct:.1f}% أكبر من الحد الأقصى المسموح {max_pct:.0f}% "
+            "(يتعدل من الإعدادات)")
+    if role != "مدير" and pct > cashier_max:
+        raise ValueError(
+            f"الكاشير يقدر يخصم لحد {cashier_max:.0f}% بس، "
+            "الخصم الأكبر محتاج مدير")
+    return round(amount, 2)
+
+
+def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
+              discount_type="", discount_value=0, payments=None, role="مدير"):
+    """items: [(product_id, qty)]. Deducts stock. Returns (sale_id, total).
+
+    payments: optional [(method, amount)] split tender; paid becomes its sum.
+    Payment rows store the amount applied to the invoice (excess = change).
+    """
+    subtotal = profit = 0.0
     lines = []
     for pid, qty in items:
         p = conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
         if p is None or p["archived"]:
             raise ValueError("منتج غير موجود أو مؤرشف")
+        if qty <= 0:
+            raise ValueError("الكمية لازم تكون أكبر من صفر")
         if p["qty"] < qty:
             raise ValueError(f"المخزون لا يكفي: {p['name']} المتاح {p['qty']}")
-        total += p["price"] * qty
+        subtotal += p["price"] * qty
         profit += (p["price"] - p["cost"]) * qty
         lines.append((p, qty))
-    if paid is None:
-        paid = total
-    if paid < 0:
-        raise ValueError("المبلغ المدفوع لا يمكن أن يكون سالبًا")
+    if not lines:
+        raise ValueError("الفاتورة فاضية")
+    discount_amount = calc_discount(conn, subtotal, discount_type,
+                                    discount_value, role)
+    total = round(subtotal - discount_amount, 2)
+    profit = round(profit - discount_amount, 2)
+    if payments:
+        tenders = []
+        for method, amount in payments:
+            if method not in PAYMENT_METHODS:
+                raise ValueError(f"طريقة دفع غير معروفة: {method}")
+            if amount is None or amount < 0:
+                raise ValueError("مبلغ الدفع لا يمكن أن يكون سالبًا")
+            if amount > 0:
+                tenders.append((method, float(amount)))
+        if not tenders:
+            raise ValueError("اكتب مبلغ الدفع")
+        paid = round(sum(a for _, a in tenders), 2)
+    else:
+        if paid is None:
+            paid = total
+        if paid < 0:
+            raise ValueError("المبلغ المدفوع لا يمكن أن يكون سالبًا")
+        tenders = [(payment, float(paid))]
+    payment_label = " + ".join(m for m, _ in tenders)
     cur = conn.execute(
-        "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid)"
-        " VALUES(?,?,?,?,?,?,?)",
-        (date.today().isoformat(), customer_id, payment, total, profit, cashier, paid))
+        "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid,"
+        "subtotal,discount_type,discount_value,discount_amount,status)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (date.today().isoformat(), customer_id, payment_label, total, profit,
+         cashier, paid, subtotal, discount_type or "", discount_value or 0,
+         discount_amount, SALE_ACTIVE))
     sale_id = cur.lastrowid
     for p, qty in lines:
         conn.execute(
-            "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost)"
+            " VALUES(?,?,?,?,?,?)",
             (sale_id, p["id"], p["name"], qty, p["price"], p["cost"]))
         conn.execute("UPDATE products SET qty=qty-? WHERE id=?", (qty, p["id"]))
+    remaining = total
+    for method, amount in tenders:
+        applied = round(min(amount, remaining), 2)
+        if applied > 0 or total == 0:
+            conn.execute(
+                "INSERT INTO sale_payments(sale_id,method,amount) VALUES(?,?,?)",
+                (sale_id, method, applied))
+        remaining = round(remaining - applied, 2)
     conn.commit()
-    audit(conn, cashier, "sale", f"#{sale_id} {total:.0f} {payment}")
+    audit(conn, cashier, "sale",
+          f"#{sale_id} {total:.0f} {payment_label}"
+          + (f" خصم {discount_amount:.0f}" if discount_amount else ""))
     return sale_id, total
+
+
+def sale_items_of(conn, sale_id):
+    return [dict(r) for r in conn.execute(
+        "SELECT *, qty-COALESCE(returned_qty,0) AS returnable FROM sale_items"
+        " WHERE sale_id=? ORDER BY id", (sale_id,))]
+
+
+def return_sale(conn, sale_id, items=None, username="admin", role="مدير",
+                reason=""):
+    """Return items from a sale. items=[(sale_item_id, qty)]; None = full.
+
+    Restocks, records a return linked to the original sale, manager only.
+    Refund is proportional to the discount actually paid. Returns
+    (return_id, refund_total).
+    """
+    if role != "مدير":
+        raise ValueError("المرتجع بصلاحية المدير بس")
+    sale = conn.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+    if sale is None:
+        raise ValueError("الفاتورة غير موجودة")
+    if (sale["status"] or SALE_ACTIVE) == SALE_CANCELLED:
+        raise ValueError("الفاتورة دي ملغاة، مفيش مرتجع عليها")
+    lines = {i["id"]: i for i in sale_items_of(conn, sale_id)}
+    if items is None:
+        items = [(i["id"], i["returnable"]) for i in lines.values()
+                 if i["returnable"] > 0]
+    if not items:
+        raise ValueError("مفيش أصناف قابلة للإرجاع في الفاتورة دي")
+    ratio = (sale["total"] / sale["subtotal"]) if sale["subtotal"] else 1.0
+    refund = profit = 0.0
+    prepared = []
+    for item_id, qty in items:
+        line = lines.get(item_id)
+        if line is None:
+            raise ValueError("صنف مش من الفاتورة دي")
+        if qty <= 0 or qty > line["returnable"]:
+            raise ValueError(
+                f"كمية مرتجع {line['name']} لازم تكون بين 1 و{line['returnable']}")
+        amount = round(line["price"] * qty * ratio, 2)
+        refund += amount
+        profit += amount - line["cost"] * qty
+        prepared.append((line, qty, amount))
+    cur = conn.execute(
+        "INSERT INTO returns(sale_id,day,total,profit,username,reason)"
+        " VALUES(?,?,?,?,?,?)",
+        (sale_id, date.today().isoformat(), round(refund, 2),
+         round(profit, 2), username, reason or ""))
+    return_id = cur.lastrowid
+    for line, qty, amount in prepared:
+        conn.execute(
+            "INSERT INTO return_items(return_id,sale_item_id,product_id,name,"
+            "qty,price,cost) VALUES(?,?,?,?,?,?,?)",
+            (return_id, line["id"], line["product_id"], line["name"], qty,
+             round(amount / qty, 2) if qty else 0, line["cost"]))
+        conn.execute(
+            "UPDATE sale_items SET returned_qty=COALESCE(returned_qty,0)+?"
+            " WHERE id=?", (qty, line["id"]))
+        if line["product_id"]:
+            conn.execute("UPDATE products SET qty=qty+? WHERE id=?",
+                         (qty, line["product_id"]))
+    conn.commit()
+    audit(conn, username, "return",
+          f"مرتجع #{return_id} من فاتورة #{sale_id} بقيمة {refund:.0f}"
+          + (f" — {reason}" if reason else ""))
+    return return_id, round(refund, 2)
+
+
+def cancel_sale(conn, sale_id, username="admin", role="مدير", reason=""):
+    """Cancel a whole invoice: restock everything, keep the record, audit."""
+    if role != "مدير":
+        raise ValueError("إلغاء الفاتورة بصلاحية المدير بس")
+    sale = conn.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+    if sale is None:
+        raise ValueError("الفاتورة غير موجودة")
+    if (sale["status"] or SALE_ACTIVE) == SALE_CANCELLED:
+        raise ValueError("الفاتورة ملغاة أصلًا")
+    if conn.execute("SELECT COUNT(*) c FROM returns WHERE sale_id=?",
+                    (sale_id,)).fetchone()["c"]:
+        raise ValueError("الفاتورة دي عليها مرتجع، كمّل مرتجع بدل الإلغاء")
+    for line in sale_items_of(conn, sale_id):
+        if line["product_id"] and line["returnable"] > 0:
+            conn.execute("UPDATE products SET qty=qty+? WHERE id=?",
+                         (line["returnable"], line["product_id"]))
+    conn.execute(
+        "UPDATE sales SET status=?, cancelled_by=?, cancelled_at=?,"
+        " cancel_reason=? WHERE id=?",
+        (SALE_CANCELLED, username, datetime.now().isoformat(timespec="seconds"),
+         reason or "", sale_id))
+    conn.commit()
+    audit(conn, username, "cancel_sale",
+          f"إلغاء فاتورة #{sale_id} بقيمة {sale['total']:.0f}"
+          + (f" — {reason}" if reason else ""))
+    return sale_id
 
 
 def make_purchase(conn, items, supplier_id=1):
@@ -447,41 +672,79 @@ def dashboard(conn):
     today = date.today().isoformat()
     row = conn.execute(
         "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p, COUNT(*) c"
-        " FROM sales WHERE day=?", (today,)).fetchone()
+        " FROM sales WHERE day=? AND COALESCE(status,?)!=?",
+        (today, SALE_ACTIVE, SALE_CANCELLED)).fetchone()
+    ret = conn.execute(
+        "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p"
+        " FROM returns WHERE day=?", (today,)).fetchone()
     stock = conn.execute(
         "SELECT COALESCE(SUM(qty*cost),0) v, COUNT(*) c FROM products"
         " WHERE COALESCE(archived,0)=0").fetchone()
     week = []
     for i in range(6, -1, -1):
         day = (date.today() - timedelta(days=i)).isoformat()
-        v = conn.execute("SELECT COALESCE(SUM(total),0) t FROM sales WHERE day=?",
-                         (day,)).fetchone()["t"]
-        week.append((day, v))
+        v = conn.execute(
+            "SELECT COALESCE(SUM(total),0) t FROM sales WHERE day=?"
+            " AND COALESCE(status,?)!=?",
+            (day, SALE_ACTIVE, SALE_CANCELLED)).fetchone()["t"]
+        r = conn.execute(
+            "SELECT COALESCE(SUM(total),0) t FROM returns WHERE day=?",
+            (day,)).fetchone()["t"]
+        week.append((day, v - r))
     recent = [dict(r) for r in conn.execute(
         "SELECT s.*, c.name customer FROM sales s LEFT JOIN customers c"
         " ON c.id=s.customer_id ORDER BY s.id DESC LIMIT 8")]
-    return {"today_total": row["t"], "today_profit": row["p"], "today_count": row["c"],
+    return {"today_total": row["t"] - ret["t"],
+            "today_profit": row["p"] - ret["p"], "today_count": row["c"],
+            "today_returns": ret["t"],
             "stock_value": stock["v"], "product_count": stock["c"],
             "week": week, "recent": recent, "low": low_stock(conn)}
 
 
 def reports(conn):
+    """Net figures: cancelled invoices excluded, returns subtracted."""
     totals = conn.execute(
-        "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p, COUNT(*) c FROM sales"
-    ).fetchone()
+        "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p,"
+        " COALESCE(SUM(discount_amount),0) d, COUNT(*) c FROM sales"
+        " WHERE COALESCE(status,?)!=?",
+        (SALE_ACTIVE, SALE_CANCELLED)).fetchone()
+    ret = conn.execute(
+        "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p,"
+        " COUNT(*) c FROM returns").fetchone()
+    cancelled = conn.execute(
+        "SELECT COUNT(*) c FROM sales WHERE status=?",
+        (SALE_CANCELLED,)).fetchone()["c"]
     by_payment = [dict(r) for r in conn.execute(
-        "SELECT payment, SUM(total) t, COUNT(*) c FROM sales GROUP BY payment ORDER BY t DESC")]
+        "SELECT p.method AS payment, SUM(p.amount) t,"
+        " COUNT(DISTINCT p.sale_id) c FROM sale_payments p"
+        " JOIN sales s ON s.id=p.sale_id"
+        " WHERE COALESCE(s.status,?)!=? GROUP BY p.method ORDER BY t DESC",
+        (SALE_ACTIVE, SALE_CANCELLED))]
     top = [dict(r) for r in conn.execute(
-        "SELECT name, SUM(qty) q, SUM(qty*price) t FROM sale_items"
-        " GROUP BY name ORDER BY q DESC LIMIT 10")]
+        "SELECT name, SUM(q) q, SUM(t) t FROM ("
+        " SELECT i.name AS name, i.qty AS q, i.qty*i.price AS t"
+        " FROM sale_items i JOIN sales s ON s.id=i.sale_id"
+        " WHERE COALESCE(s.status,?)!=?"
+        " UNION ALL"
+        " SELECT name, -qty, -qty*price FROM return_items)"
+        " GROUP BY name HAVING q>0 ORDER BY q DESC LIMIT 10",
+        (SALE_ACTIVE, SALE_CANCELLED))]
     sales = [dict(r) for r in conn.execute(
-        "SELECT s.*, c.name customer FROM sales s LEFT JOIN customers c"
+        "SELECT s.*, c.name customer,"
+        " COALESCE((SELECT SUM(total) FROM returns r WHERE r.sale_id=s.id),0)"
+        " AS returned_total FROM sales s LEFT JOIN customers c"
         " ON c.id=s.customer_id ORDER BY s.id DESC LIMIT 100")]
+    returns = [dict(r) for r in conn.execute(
+        "SELECT * FROM returns ORDER BY id DESC LIMIT 50")]
     purchases = [dict(r) for r in conn.execute(
         "SELECT p.*, s.name supplier FROM purchases p LEFT JOIN suppliers s"
         " ON s.id=p.supplier_id ORDER BY p.id DESC LIMIT 50")]
-    return {"total": totals["t"], "profit": totals["p"], "count": totals["c"],
-            "by_payment": by_payment, "top": top, "sales": sales, "purchases": purchases}
+    return {"total": totals["t"] - ret["t"], "gross_total": totals["t"],
+            "profit": totals["p"] - ret["p"], "count": totals["c"],
+            "discount_total": totals["d"], "returns_total": ret["t"],
+            "returns_count": ret["c"], "cancelled_count": cancelled,
+            "by_payment": by_payment, "top": top, "sales": sales,
+            "returns": returns, "purchases": purchases}
 
 
 def get_setting(conn, key, default=""):
@@ -520,6 +783,11 @@ def receipt_data(conn, sale_id):
         " WHERE sale_id=? ORDER BY id", (sale_id,))]
     total = sale["total"] or 0
     paid = sale["paid"] if sale["paid"] is not None else total
+    payments = [dict(r) for r in conn.execute(
+        "SELECT method, amount FROM sale_payments WHERE sale_id=? ORDER BY id",
+        (sale_id,))]
+    if not payments:
+        payments = [{"method": sale["payment"], "amount": min(paid, total)}]
     return {
         "shop_name": get_setting(conn, "shop_name", "محلي") or "محلي",
         "shop_phone": get_setting(conn, "shop_phone", ""),
@@ -528,7 +796,12 @@ def receipt_data(conn, sale_id):
         "thanks": get_setting(conn, "receipt_thanks", DEFAULT_THANKS) or DEFAULT_THANKS,
         "sale_id": sale["id"], "day": sale["day"],
         "cashier": sale["cashier"] or "-", "customer": sale["customer"] or "عميل نقدي",
-        "payment": sale["payment"], "items": items,
+        "payment": sale["payment"], "payments": payments, "items": items,
+        "status": sale["status"] or SALE_ACTIVE,
+        "subtotal": sale["subtotal"] if sale["subtotal"] is not None else total,
+        "discount_amount": sale["discount_amount"] or 0,
+        "discount_type": sale["discount_type"] or "",
+        "discount_value": sale["discount_value"] or 0,
         "items_total": sum(i["line_total"] for i in items),
         "total": total, "paid": paid, "change": max(0.0, paid - total),
         "remaining": max(0.0, total - paid),
@@ -556,10 +829,16 @@ def receipt_text(data):
     for i in data["items"]:
         lines.append(f"{i['name']}")
         lines.append(f"  {i['qty']} × {_fmt(i['price'])} = {_fmt(i['line_total'])} {cur}")
-    lines += ["-" * 32,
-              f"الإجمالي: {_fmt(data['total'])} {cur}",
-              f"طريقة الدفع: {data['payment']}",
-              f"المدفوع: {_fmt(data['paid'])} {cur}"]
+    if data.get("status") == SALE_CANCELLED:
+        lines.append("*** فاتورة ملغاة ***")
+    lines.append("-" * 32)
+    if data.get("discount_amount"):
+        lines.append(f"قبل الخصم: {_fmt(data['subtotal'])} {cur}")
+        lines.append(f"الخصم: -{_fmt(data['discount_amount'])} {cur}")
+    lines.append(f"الإجمالي: {_fmt(data['total'])} {cur}")
+    for pay in data.get("payments", []):
+        lines.append(f"دفع {pay['method']}: {_fmt(pay['amount'])} {cur}")
+    lines.append(f"المدفوع: {_fmt(data['paid'])} {cur}")
     if data["change"] > 0:
         lines.append(f"الباقي: {_fmt(data['change'])} {cur}")
     if data["remaining"] > 0:
@@ -578,6 +857,15 @@ def receipt_html(data):
         f"<td align='center'>{_fmt(i['price'])}</td>"
         f"<td align='left'>{_fmt(i['line_total'])}</td></tr>"
         for i in data["items"])
+    pay_rows = "".join(
+        f"<div>دفع {e(str(pay['method']))}: {_fmt(pay['amount'])} {cur}</div>"
+        for pay in data.get("payments", []))
+    discount_row = ""
+    if data.get("discount_amount"):
+        discount_row = (f"<div>قبل الخصم: {_fmt(data['subtotal'])} {cur}</div>"
+                        f"<div>الخصم: -{_fmt(data['discount_amount'])} {cur}</div>")
+    cancelled_row = ("<div class='center'><b>*** فاتورة ملغاة ***</b></div>"
+                     if data.get("status") == SALE_CANCELLED else "")
     extra = ""
     if data["change"] > 0:
         extra += f"<div>الباقي: <b>{_fmt(data['change'])} {cur}</b></div>"
@@ -602,8 +890,9 @@ td {{ padding:2px 0; }} .total {{ font-size:13pt; font-weight:bold; }}
 <div>العميل: {e(str(data['customer']))}</div><hr>
 <table><tr><td><b>الصنف</b></td><td align='center'><b>كمية</b></td>
 <td align='center'><b>سعر</b></td><td align='left'><b>إجمالي</b></td></tr>{rows}</table><hr>
+{cancelled_row}{discount_row}
 <div class="total">الإجمالي: {_fmt(data['total'])} {cur}</div>
-<div>طريقة الدفع: {e(str(data['payment']))}</div>
+{pay_rows}
 <div>المدفوع: {_fmt(data['paid'])} {cur}</div>{extra}<hr>
 <div class="center">{e(data['thanks'])}</div>
 <div class="center" style="font-size:8pt;">SISTMAWY</div>
