@@ -11,8 +11,16 @@ keeps it in %LOCALAPPDATA%\\SISTMAWY (see app/paths.py), so updating or
 reinstalling never touches shop data.
 """
 import os
+import sys
 
 ROOT = os.path.abspath(SPECPATH)
+
+# logo.png / SISTMAWY.ico are binary and not in the GitHub repo (text
+# uploads only), so a fresh clone does not have them. Generate them
+# from brand/symbol.svg geometry before Analysis looks for them.
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import make_assets
+make_assets.ensure_assets(ROOT)
 
 datas = [
     (os.path.join(ROOT, "assets", "logo.png"), "assets"),

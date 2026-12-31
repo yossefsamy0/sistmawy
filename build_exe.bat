@@ -38,6 +38,14 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo Generating logo/icon if missing ^(not in the GitHub repo^)...
+"%PY%" tools\make_assets.py
+if errorlevel 1 (
+    echo [ERROR] Could not generate logo.png / SISTMAWY.ico.
+    pause
+    exit /b 1
+)
+
 echo Building SISTMAWY.exe ... this can take a few minutes.
 "%PY%" -m PyInstaller --noconfirm --clean SISTMAWY.spec
 if errorlevel 1 (

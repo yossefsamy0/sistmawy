@@ -661,7 +661,7 @@ def test_a4_receipt_html_differs_from_80mm():
     sale_id, _ = core.make_sale(conn, [(pid, 1)], "كاش")
     data = core.receipt_data(conn, sale_id)
     assert "24pt" in core.receipt_html(data, "A4")
-    assert "16pt" in core.receipt_html(data, "80")
+    assert "15pt" in core.receipt_html(data, "80")
     assert "فاتورة رقم" in core.receipt_html(data, "A4")
 
 
@@ -679,3 +679,46 @@ def test_migration_v5_to_v6_adds_expiry_keeps_data():
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert len(core.list_products(conn)) > 0
     assert core.list_products(conn)[0]["expiry_date"] is None
+
+
+def test_receipt_80mm_long_names_and_big_numbers():
+    conn = fresh()
+    pid = core.add_product(conn, "تيشيرت قطن مصري فاخر مقاس كبير لون كحلي غامق",
+                           "ملابس", "XL", "كحلي", "777001", 9000, 12345.5, 50)
+    sale_id, total = core.make_sale(conn, [(pid, 12)], "كاش",
+                                    paid=200000)
+    data = core.receipt_data(conn, sale_id)
+    html = core.receipt_html(data, "80")
+    # Long name present in full (wraps, never cut) and numbers isolated LTR.
+    assert "تيشيرت قطن مصري فاخر مقاس كبير لون كحلي غامق" in html
+    assert "table-layout:fixed" in html and "overflow-wrap:break-word" in html
+    assert "dir='ltr'" in html
+    assert "148,146" in html          # 12 x 12,345.5 line total
+    assert "51,854" in html           # change 200,000 - 148,146
+    assert "9.5pt" in html            # 80mm body font, not the old 11pt
+    for width in ("42%", "12%", "21%", "25%"):
+        assert width in html          # columns add up to 100%
+    text = core.receipt_text(data)
+    assert "148,146" in text and "51,854" in text
+
+
+def test_make_assets_generates_missing_binaries():
+    import importlib.util, struct
+    spec = importlib.util.spec_from_file_location(
+        "make_assets", os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "tools", "make_assets.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    root = tempfile.mkdtemp()  # like a fresh clone: no binaries at all
+    written = mod.ensure_assets(root)
+    assert len(written) == 3
+    for rel in ("logo.png", os.path.join("assets", "logo.png"),
+                "SISTMAWY.ico"):
+        assert os.path.getsize(os.path.join(root, rel)) > 0
+    with open(os.path.join(root, "logo.png"), "rb") as fh:
+        assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
+    with open(os.path.join(root, "SISTMAWY.ico"), "rb") as fh:
+        reserved, kind, count = struct.unpack("<HHH", fh.read(6))
+    assert (reserved, kind) == (0, 1) and count == 7
+    assert mod.ensure_assets(root) == []  # existing files kept

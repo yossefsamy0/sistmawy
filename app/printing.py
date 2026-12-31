@@ -48,23 +48,37 @@ def _make_printer(printer_name="", paper="80"):
     return printer
 
 
-def _document(data, paper="80"):
+def _fit_document(doc, printer):
+    """Bind the document to the printer's real page width.
+
+    Without this QTextDocument lays out at its default (wide) width and
+    the 80mm roll clips names and shoves numbers off the paper -- the
+    A4 page looked fine only because the default is close to A4.
+    """
+    rect = printer.pageRect(QPrinter.Point)
+    doc.setPageSize(QSizeF(rect.width(), rect.height()))
+    doc.setTextWidth(rect.width())
+    doc.setDocumentMargin(0)
+    return doc
+
+
+def _document(data, paper="80", printer=None):
     doc = QTextDocument()
     doc.setHtml(core.receipt_html(data, paper))
-    return doc
+    return _fit_document(doc, printer) if printer is not None else doc
 
 
-def _html_document(html):
+def _html_document(html, printer=None):
     doc = QTextDocument()
     doc.setHtml(html)
-    return doc
+    return _fit_document(doc, printer) if printer is not None else doc
 
 
 def print_html(conn, html, audit_action="document_printed", details=""):
     """Print any 80mm HTML document (repayment receipt, statement)."""
     name = core.get_setting(conn, "printer_name", "")
     printer = _make_printer(name)
-    _html_document(html).print_(printer)
+    _html_document(html, printer).print_(printer)
     core.audit(conn, "print", audit_action, details)
     return name or default_printer_name()
 
@@ -73,7 +87,7 @@ def preview_html(parent, conn, html, title):
     printer = _make_printer(core.get_setting(conn, "printer_name", ""))
     dialog = QPrintPreviewDialog(printer, parent)
     dialog.setWindowTitle(title)
-    dialog.paintRequested.connect(lambda p: _html_document(html).print_(p))
+    dialog.paintRequested.connect(lambda p: _html_document(html, p).print_(p))
     dialog.exec()
 
 
@@ -81,7 +95,7 @@ def save_html_pdf(conn, html, path, audit_action="document_pdf"):
     printer = _make_printer()
     printer.setOutputFormat(QPrinter.PdfFormat)
     printer.setOutputFileName(path)
-    _html_document(html).print_(printer)
+    _html_document(html, printer).print_(printer)
     core.audit(conn, "print", audit_action, path)
     return path
 
@@ -93,7 +107,7 @@ def preview_receipt(parent, conn, sale_id):
     printer = _make_printer(core.get_setting(conn, "printer_name", ""), paper)
     dialog = QPrintPreviewDialog(printer, parent)
     dialog.setWindowTitle(f"معاينة فاتورة {sale_id}")
-    dialog.paintRequested.connect(lambda p: _document(data, paper).print_(p))
+    dialog.paintRequested.connect(lambda p: _document(data, paper, p).print_(p))
     dialog.exec()
     core.audit(conn, "print", "receipt_preview", f"#{sale_id}")
 
@@ -106,7 +120,7 @@ def print_receipt(conn, sale_id, printer_name=None):
         name = core.get_setting(conn, "printer_name", "")
     paper = receipt_paper(conn)
     printer = _make_printer(name, paper)
-    _document(data, paper).print_(printer)
+    _document(data, paper, printer).print_(printer)
     core.audit(conn, "print", "receipt_printed",
                f"#{sale_id} -> {name or 'default'}")
     return name or default_printer_name()
@@ -119,6 +133,6 @@ def save_receipt_pdf(conn, sale_id, path):
     printer = _make_printer(paper=paper)
     printer.setOutputFormat(QPrinter.PdfFormat)
     printer.setOutputFileName(path)
-    _document(data, paper).print_(printer)
+    _document(data, paper, printer).print_(printer)
     core.audit(conn, "print", "receipt_pdf", f"#{sale_id} -> {path}")
     return path

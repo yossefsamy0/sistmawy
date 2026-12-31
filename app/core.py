@@ -1207,56 +1207,94 @@ def receipt_text(data):
     return "\n".join(lines)
 
 
+def _num(v):
+    """Number isolated LTR so Arabic text never flips digits/separators."""
+    text = v if isinstance(v, str) else _fmt(v)
+    return f"<span dir='ltr' class='num'>{text}</span>"
+
+
 def receipt_html(data, paper="80"):
-    """RTL HTML for an 80mm thermal roll or a full A4 invoice page."""
+    """RTL HTML for an 80mm thermal roll or a full A4 invoice page.
+
+    80mm rules (printable width ~72mm after margins): small font, fixed
+    column widths that add up to 100%, long names wrap to a second line
+    instead of being cut, and every number is bidi-isolated LTR with
+    tabular alignment so totals line up under each other.
+    """
     import html as _html
     e = _html.escape
     cur = e(data["currency"])
+    a4 = paper == "A4"
     rows = "".join(
-        f"<tr><td>{e(i['name'])}</td><td align='center'>{i['qty']}</td>"
-        f"<td align='center'>{_fmt(i['price'])}</td>"
-        f"<td align='left'>{_fmt(i['line_total'])}</td></tr>"
+        f"<tr><td class='name'>{e(i['name'])}</td>"
+        f"<td class='qty'>{_num(i['qty'])}</td>"
+        f"<td class='price'>{_num(i['price'])}</td>"
+        f"<td class='line'>{_num(i['line_total'])}</td></tr>"
         for i in data["items"])
-    pay_rows = "".join(
-        f"<div>دفع {e(str(pay['method']))}: {_fmt(pay['amount'])} {cur}</div>"
-        for pay in data.get("payments", []))
-    discount_row = ""
+
+    def money_row(label, value, bold=False, minus=False):
+        sign = "-" if minus else ""
+        cls = " class='total'" if bold else ""
+        return (f"<tr{cls}><td class='label'>{label}</td>"
+                f"<td class='value'>{sign}{_num(value)} {cur}</td></tr>")
+
+    totals = ""
     if data.get("discount_amount"):
-        discount_row = (f"<div>قبل الخصم: {_fmt(data['subtotal'])} {cur}</div>"
-                        f"<div>الخصم: -{_fmt(data['discount_amount'])} {cur}</div>")
+        totals += money_row("قبل الخصم", data["subtotal"])
+        totals += money_row("الخصم", data["discount_amount"], minus=True)
+    totals += money_row("الإجمالي", data["total"], bold=True)
+    for pay in data.get("payments", []):
+        totals += money_row(f"دفع {e(str(pay['method']))}", pay["amount"])
+    totals += money_row("المدفوع", data["paid"])
+    if data["change"] > 0:
+        totals += money_row("الباقي", data["change"], bold=True)
+    if data["remaining"] > 0:
+        totals += money_row("المتبقي آجل", data["remaining"], bold=True)
+        if data.get("customer_balance"):
+            totals += money_row("إجمالي مديونية العميل",
+                                data["customer_balance"], bold=True)
     cancelled_row = ("<div class='center'><b>*** فاتورة ملغاة ***</b></div>"
                      if data.get("status") == SALE_CANCELLED else "")
-    extra = ""
-    if data["change"] > 0:
-        extra += f"<div>الباقي: <b>{_fmt(data['change'])} {cur}</b></div>"
-    if data["remaining"] > 0:
-        extra += f"<div>المتبقي آجل: <b>{_fmt(data['remaining'])} {cur}</b></div>"
-        if data.get("customer_balance"):
-            extra += (f"<div>إجمالي مديونية العميل: "
-                      f"<b>{_fmt(data['customer_balance'])} {cur}</b></div>")
     contact = ""
     if data["shop_address"]:
         contact += f"<div>{e(data['shop_address'])}</div>"
     if data["shop_phone"]:
-        contact += f"<div>تليفون: {e(data['shop_phone'])}</div>"
+        contact += (f"<div>تليفون: <span dir='ltr' class='num'>"
+                    f"{e(data['shop_phone'])}</span></div>")
+    body_pt = 13 if a4 else 9.5
+    shop_pt = 24 if a4 else 15
+    total_pt = 18 if a4 else 12
+    pad = "8px 4px" if a4 else "2px 1px"
     return f"""<html dir="rtl"><head><meta charset="utf-8"><style>
-body {{ font-family:'Cairo','Segoe UI'; font-size:{'13pt' if paper == 'A4' else '11pt'}; color:#000; }}
-.center {{ text-align:center; }} .shop {{ font-size:{'24pt' if paper == 'A4' else '16pt'}; font-weight:bold; }}
-hr {{ border:none; border-top:1px dashed #000; }}
-table {{ width:100%; border-collapse:collapse; }}
-td {{ padding:{'8px 4px' if paper == 'A4' else '2px 0'}; }} .total {{ font-size:{'18pt' if paper == 'A4' else '13pt'}; font-weight:bold; }}
+body {{ font-family:'Cairo','Segoe UI',sans-serif; font-size:{body_pt}pt; color:#000; margin:0; }}
+.center {{ text-align:center; }} .shop {{ font-size:{shop_pt}pt; font-weight:bold; }}
+hr {{ border:none; border-top:1px dashed #000; margin:4px 0; }}
+table {{ width:100%; border-collapse:collapse; table-layout:fixed; }}
+td {{ padding:{pad}; vertical-align:top; overflow-wrap:break-word; }}
+.num {{ direction:ltr; unicode-bidi:isolate; }}
+td.name {{ width:42%; text-align:right; }}
+td.qty {{ width:12%; text-align:center; }}
+td.price {{ width:21%; text-align:left; }}
+td.line {{ width:25%; text-align:left; font-weight:bold; }}
+table.totals td.label {{ width:58%; text-align:right; }}
+table.totals td.value {{ width:42%; text-align:left; }}
+tr.total td {{ font-size:{total_pt}pt; font-weight:bold; }}
+.meta td {{ padding:1px 0; }}
 </style></head><body>
 <div class="center shop">{e(data['shop_name'])}</div>
 <div class="center">{contact}</div><hr>
-<div>فاتورة رقم: <b>{data['sale_id']}</b></div>
-<div>التاريخ: {e(str(data['day']))} &nbsp; الكاشير: {e(str(data['cashier']))}</div>
-<div>العميل: {e(str(data['customer']))}</div><hr>
-<table><tr><td><b>الصنف</b></td><td align='center'><b>كمية</b></td>
-<td align='center'><b>سعر</b></td><td align='left'><b>إجمالي</b></td></tr>{rows}</table><hr>
-{cancelled_row}{discount_row}
-<div class="total">الإجمالي: {_fmt(data['total'])} {cur}</div>
-{pay_rows}
-<div>المدفوع: {_fmt(data['paid'])} {cur}</div>{extra}<hr>
+<table class="meta">
+<tr><td>فاتورة رقم: <b>{_num(data['sale_id'])}</b></td>
+<td style="text-align:left;">التاريخ: {_num(data['day'])}</td></tr>
+<tr><td>الكاشير: {e(str(data['cashier']))}</td>
+<td style="text-align:left;">العميل: {e(str(data['customer']))}</td></tr>
+</table><hr>
+<table>
+<tr><td class='name'><b>الصنف</b></td><td class='qty'><b>كمية</b></td>
+<td class='price'><b>سعر</b></td><td class='line'><b>إجمالي</b></td></tr>
+{rows}</table><hr>
+{cancelled_row}
+<table class="totals">{totals}</table><hr>
 <div class="center">{e(data['thanks'])}</div>
 <div class="center" style="font-size:8pt;">SISTMAWY</div>
 </body></html>"""
