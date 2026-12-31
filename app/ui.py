@@ -190,7 +190,8 @@ class LoginDialog(QDialog):
 
 class MainWindow(QMainWindow):
     PAGES = ["لوحة التحكم", "نقطة البيع POS", "المنتجات", "المخزون",
-             "العملاء والموردين", "المشتريات", "التقارير", "الإعدادات"]
+             "العملاء والموردين", "الديون والآجل", "المشتريات",
+             "التقارير", "الإعدادات"]
 
     def __init__(self, conn, user):
         super().__init__()
@@ -218,7 +219,7 @@ class MainWindow(QMainWindow):
         sl.addSpacing(18)
         self.nav_buttons = []
         areas = ["dashboard", "pos", "products", "inventory", "parties",
-                 "purchases", "reports", "settings"]
+                 "debts", "purchases", "reports", "settings"]
         for i, name in enumerate(self.PAGES):
             if not core.can(user["role"], areas[i]):
                 b = QPushButton(name + " (للمدير)", objectName="nav")
@@ -236,8 +237,9 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         self.builders = [self.page_dashboard, self.page_pos, self.page_products,
-                         self.page_inventory, self.page_parties, self.page_purchases,
-                         self.page_reports, self.page_settings]
+                         self.page_inventory, self.page_parties, self.page_debts,
+                         self.page_purchases, self.page_reports,
+                         self.page_settings]
         self.page_widgets = [None] * len(self.PAGES)
         lay.addWidget(sidebar)
         lay.addWidget(self.stack, 1)
@@ -269,7 +271,9 @@ class MainWindow(QMainWindow):
                              ("ربح النهاردة", money(d["today_profit"])),
                              ("فواتير النهاردة", str(d["today_count"])),
                              ("قيمة المخزون", money(d["stock_value"])),
-                             ("عدد المنتجات", str(d["product_count"]))]:
+                             ("ديون العملاء", money(d["total_debt"])),
+                             ("سداد آجل النهاردة",
+                              money(d["today_debt_collected"]))]:
             c, _ = card(title, value)
             row.addWidget(c)
         lay.addLayout(row)
@@ -286,6 +290,11 @@ class MainWindow(QMainWindow):
             r.addWidget(QLabel(money(v)))
             r.addStretch()
             lay.addLayout(r)
+        if d["old_debts"]:
+            lay.addWidget(QLabel("تنبيه ديون قديمة: " + "، ".join(
+                f"{x['name']} عليه {money(x['balance'])}"
+                f" من {x['oldest_age_days']} يوم"
+                for x in d["old_debts"])))
         if d["low"]:
             lay.addWidget(QLabel("تنبيه نقص مخزون: " + "، ".join(
                 f"{p['name']} ({p['qty']})" for p in d["low"])))
@@ -428,13 +437,39 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "الخصم", "قيمة الخصم لازم تكون رقم")
             return
         _sub, _disc, _total, payments, _paid = self._cart_numbers()
+        customer_id = self.pos_customer.currentData()
+        remaining = round(_total - min(_paid, _total), 2)
+        allow_over = False
+        if remaining > 0:
+            cust = next((c for c in core.list_parties(self.conn, "customers")
+                         if c["id"] == customer_id), None)
+            if cust is None or cust.get("is_walkin"):
+                QMessageBox.warning(
+                    self, "بيع آجل",
+                    "المتبقي آجل لازم يكون على عميل مسجل.\n"
+                    "اختار العميل من قائمة العملاء أو ادفع الفاتورة كاملة.")
+                return
+            limit = cust.get("credit_limit")
+            if limit is not None:
+                new_balance = core.customer_balance(self.conn, customer_id) \
+                    + remaining
+                if new_balance > limit:
+                    answer = QMessageBox.question(
+                        self, "تحذير حد الائتمان",
+                        f"مديونية {cust['name']} هتبقى {money(new_balance)}"
+                        f" وحد الائتمان بتاعه {money(limit)}.\n"
+                        "تكمل البيع الآجل رغم التجاوز؟")
+                    if answer != QMessageBox.Yes:
+                        return
+                    allow_over = True
         try:
             sale_id, total = core.make_sale(
                 self.conn, list(self.cart.items()), payments[0][0],
-                self.pos_customer.currentData(), self.user["username"],
+                customer_id, self.user["username"],
                 payments=payments,
                 discount_type=self.pos_discount_type.currentData(),
-                discount_value=dval, role=self.user["role"])
+                discount_value=dval, role=self.user["role"],
+                allow_over_credit_limit=allow_over)
         except ValueError as e:
             QMessageBox.warning(self, "خطأ", str(e))
             return
@@ -575,15 +610,19 @@ class MainWindow(QMainWindow):
         w, lay = self.page_wrap("العملاء والموردين")
         self.party_name = QLineEdit(placeholderText="الاسم")
         self.party_phone = QLineEdit(placeholderText="الموبايل")
+        self.party_credit = QLineEdit(
+            placeholderText="حد ائتمان العميل للآجل (فاضي = من غير حد)")
         btns = QHBoxLayout()
         for label, table in [("إضافة عميل", "customers"), ("إضافة مورد", "suppliers")]:
             b = QPushButton(label)
             b.clicked.connect(lambda _, t=table: self.add_party(t))
             btns.addWidget(b)
-        self.customers_table = make_table(["عميل", "موبايل"])
+        self.customers_table = make_table(
+            ["عميل", "موبايل", "حد الائتمان", "المديونية"])
         self.suppliers_table = make_table(["مورد", "موبايل"])
         lay.addWidget(self.party_name)
         lay.addWidget(self.party_phone)
+        lay.addWidget(self.party_credit)
         lay.addLayout(btns)
         lay.addWidget(QLabel("العملاء", objectName="title"))
         lay.addWidget(self.customers_table)
@@ -599,8 +638,12 @@ class MainWindow(QMainWindow):
         return w
 
     def refresh_parties(self):
-        fill_table(self.customers_table,
-                   [[c["name"], c["phone"]] for c in core.list_parties(self.conn, "customers")])
+        fill_table(self.customers_table, [
+            [c["name"], c["phone"],
+             money(c["credit_limit"]) if c.get("credit_limit") is not None
+             else "من غير حد",
+             money(core.customer_balance(self.conn, c["id"]))]
+            for c in core.list_parties(self.conn, "customers")])
         fill_table(self.suppliers_table,
                    [[s["name"], s["phone"]] for s in core.list_parties(self.conn, "suppliers")])
 
@@ -618,10 +661,193 @@ class MainWindow(QMainWindow):
             self.refresh_parties()
 
     def add_party(self, table):
-        if self.party_name.text().strip():
+        if not self.party_name.text().strip():
+            return
+        credit = None
+        if table == "customers" and self.party_credit.text().strip():
+            try:
+                credit = float(self.party_credit.text())
+            except ValueError:
+                QMessageBox.warning(self, "حد الائتمان",
+                                    "حد الائتمان لازم يكون رقم")
+                return
+        try:
             core.add_party(self.conn, table, self.party_name.text().strip(),
-                           self.party_phone.text().strip())
-            self.refresh_parties()
+                           self.party_phone.text().strip(),
+                           credit_limit=credit)
+        except ValueError as e:
+            QMessageBox.warning(self, "خطأ", str(e))
+            return
+        self.refresh_parties()
+
+    # ---------- Debts / credit (الديون والآجل) ----------
+    def page_debts(self):
+        w, lay = self.page_wrap("الديون والآجل")
+        debts = core.list_debts(self.conn)
+        owing = [d for d in debts if d["balance"] > 0]
+        row = QHBoxLayout()
+        for title, value in [
+                ("إجمالي ديون العملاء",
+                 money(sum(d["balance"] for d in owing))),
+                ("عملاء عليهم مديونية", str(len(owing))),
+                ("ديون قديمة محتاجة متابعة", str(len(core.old_debts(self.conn))))]:
+            c, _ = card(title, value)
+            row.addWidget(c)
+        lay.addLayout(row)
+        self.debt_search = QLineEdit(placeholderText="ابحث باسم العميل أو موبايله…")
+        self.debt_search.textChanged.connect(self.refresh_debts)
+        lay.addWidget(self.debt_search)
+        self.debt_table = make_table(
+            ["العميل", "موبايل", "المديونية", "حد الائتمان",
+             "آخر حركة", "أقدم دين"])
+        lay.addWidget(self.debt_table)
+        btns = QHBoxLayout()
+        for label, fn in [("تسجيل سداد", self.repay_dialog),
+                          ("كشف حساب العميل", self.statement_dialog)]:
+            b = QPushButton(label)
+            b.clicked.connect(lambda _, f=fn: self._selected_debt(f))
+            btns.addWidget(b)
+        lay.addLayout(btns)
+        self.refresh_debts()
+        return w
+
+    def refresh_debts(self):
+        self.debt_rows = core.list_debts(self.conn, self.debt_search.text())
+        fill_table(self.debt_table, [
+            [d["name"], d["phone"] or "-", money(d["balance"]),
+             money(d["credit_limit"]) if d["credit_limit"] is not None
+             else "من غير حد",
+             d["last_movement"] or "-",
+             f"{d['oldest_age_days']} يوم" if d["oldest_age_days"] is not None
+             else "-"]
+            for d in self.debt_rows])
+
+    def _selected_debt(self, fn):
+        row = self.debt_table.currentRow()
+        if row < 0 or row >= len(self.debt_rows):
+            QMessageBox.information(self, "الديون", "اختار عميل الأول")
+            return
+        fn(self.debt_rows[row])
+
+    def repay_dialog(self, debt):
+        if debt["balance"] <= 0:
+            QMessageBox.information(self, "السداد",
+                                    f"{debt['name']} ما عليهوش مديونية")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"سداد آجل — {debt['name']}")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(f"المديونية الحالية: {money(debt['balance'])}"))
+        amount = QLineEdit(placeholderText="مبلغ السداد")
+        method = QComboBox()
+        method.addItems(core.PAYMENT_METHODS)
+        note = QLineEdit(placeholderText="ملحوظة (اختياري)")
+        form = QFormLayout()
+        form.addRow("المبلغ", amount)
+        form.addRow("طريقة الدفع", method)
+        form.addRow("ملحوظة", note)
+        lay.addLayout(form)
+        btns = QHBoxLayout()
+        ok = QPushButton("تسجيل السداد", objectName="primary")
+        cancel = QPushButton("رجوع")
+        cancel.clicked.connect(dlg.reject)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
+
+        def do_repay():
+            try:
+                value = float(amount.text())
+            except ValueError:
+                QMessageBox.warning(dlg, "السداد", "المبلغ لازم يكون رقم")
+                return
+            try:
+                payment_id, remaining = core.record_debt_payment(
+                    self.conn, debt["id"], value, method.currentText(),
+                    note.text().strip(), self.user["username"])
+            except ValueError as e:
+                QMessageBox.warning(dlg, "السداد", str(e))
+                return
+            dlg.accept()
+            answer = QMessageBox.question(
+                self, "تم السداد",
+                f"اتسجل سداد {money(value)} من {debt['name']}،"
+                f" والمتبقي {money(remaining)}.\nتطبع إيصال السداد؟")
+            if answer == QMessageBox.Yes:
+                try:
+                    data = core.repayment_data(self.conn, payment_id)
+                    printing.print_html(
+                        self.conn, core.repayment_html(data),
+                        "repayment_printed", f"#{payment_id}")
+                except Exception as e:
+                    core.log_error(e, "print repayment")
+                    QMessageBox.warning(self, "الطباعة",
+                                        core.friendly_error(e))
+            self.show_page(5)
+
+        ok.clicked.connect(do_repay)
+        dlg.exec()
+
+    def statement_dialog(self, debt):
+        stmt = core.customer_statement(self.conn, debt["id"])
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"كشف حساب — {debt['name']}")
+        dlg.resize(760, 560)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            f"{debt['name']} — الرصيد المستحق: {money(stmt['balance'])}",
+            objectName="title"))
+        t = make_table(["اليوم", "الحركة", "عليه", "له", "الرصيد"])
+        fill_table(t, [[e["day"], e["desc"],
+                        money(e["debit"]) if e["debit"] else "-",
+                        money(e["credit"]) if e["credit"] else "-",
+                        money(e["balance"])] for e in stmt["entries"]])
+        lay.addWidget(t)
+        btns = QHBoxLayout()
+        print_btn = QPushButton("طباعة الكشف")
+        preview_btn = QPushButton("معاينة")
+        pdf_btn = QPushButton("حفظ PDF")
+        close_btn = QPushButton("رجوع")
+        close_btn.clicked.connect(dlg.reject)
+
+        def do_print():
+            try:
+                printing.print_html(self.conn, core.statement_html(stmt),
+                                    "statement_printed", debt["name"])
+            except Exception as e:
+                core.log_error(e, "print statement")
+                QMessageBox.warning(dlg, "الطباعة", core.friendly_error(e))
+
+        def do_preview():
+            try:
+                printing.preview_html(dlg, self.conn,
+                                      core.statement_html(stmt),
+                                      f"كشف حساب {debt['name']}")
+            except Exception as e:
+                core.log_error(e, "preview statement")
+                QMessageBox.warning(dlg, "المعاينة", core.friendly_error(e))
+
+        def do_pdf():
+            path, _ = QFileDialog.getSaveFileName(
+                dlg, "حفظ كشف الحساب PDF",
+                f"كشف-حساب-{debt['name']}.pdf", "PDF (*.pdf)")
+            if not path:
+                return
+            try:
+                printing.save_html_pdf(self.conn, core.statement_html(stmt),
+                                       path, "statement_pdf")
+                QMessageBox.information(dlg, "تم", f"اتحفظ الكشف في:\n{path}")
+            except Exception as e:
+                core.log_error(e, "statement pdf")
+                QMessageBox.warning(dlg, "حفظ PDF", core.friendly_error(e))
+
+        print_btn.clicked.connect(do_print)
+        preview_btn.clicked.connect(do_preview)
+        pdf_btn.clicked.connect(do_pdf)
+        for b in (print_btn, preview_btn, pdf_btn, close_btn):
+            btns.addWidget(b)
+        lay.addLayout(btns)
+        dlg.exec()
 
     # ---------- Purchases ----------
     def page_purchases(self):
@@ -770,7 +996,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "تم المرتجع",
                 f"رجع للمخزون، وقيمة المرتجع {money(refund)}")
-            self.show_page(6)
+            self.show_page(7)
         ok.clicked.connect(do_return)
         dlg.exec()
 
@@ -792,7 +1018,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "إلغاء فاتورة", str(e))
             return
         QMessageBox.information(self, "تم", "اتلغت الفاتورة ورجع المخزون")
-        self.show_page(6)
+        self.show_page(7)
 
     # ---------- Settings ----------
     def page_settings(self):
@@ -824,6 +1050,8 @@ class MainWindow(QMainWindow):
         form.addRow("أقصى خصم مسموح %", self.discount_max)
         self.discount_cashier_max = QLineEdit(f"{cashier_max:g}")
         form.addRow("أقصى خصم للكاشير %", self.discount_cashier_max)
+        self.debt_alert = QLineEdit(str(core.debt_alert_days(self.conn)))
+        form.addRow("تنبيه الدين القديم بعد كام يوم", self.debt_alert)
         self.theme_ink = QLineEdit(core.get_setting(self.conn, "theme_ink", INK))
         self.theme_accent = QLineEdit(core.get_setting(self.conn, "theme_accent", LIME))
         self.theme_bg = QLineEdit(core.get_setting(self.conn, "theme_bg", BG))
@@ -877,6 +1105,12 @@ class MainWindow(QMainWindow):
                     core.set_setting(self.conn, key, f"{value:g}")
             except ValueError:
                 pass
+        try:
+            days = int(float(self.debt_alert.text()))
+            if days >= 1:
+                core.set_setting(self.conn, "debt_alert_days", str(days))
+        except ValueError:
+            pass
         core.set_setting(self.conn, "theme_ink", self.theme_ink.text().strip())
         core.set_setting(self.conn, "theme_accent", self.theme_accent.text().strip())
         core.set_setting(self.conn, "theme_bg", self.theme_bg.text().strip())

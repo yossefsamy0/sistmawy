@@ -14,7 +14,7 @@ LOG_PATH = os.path.join(BASE_DIR, "logs", "sistmawy.log")
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SALE_ACTIVE = "مكتملة"
 SALE_CANCELLED = "ملغاة"
 
@@ -84,7 +84,8 @@ CREATE TABLE IF NOT EXISTS products(
  archived INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS customers(
  id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT,
- archived INTEGER DEFAULT 0);
+ archived INTEGER DEFAULT 0, credit_limit REAL,
+ is_walkin INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS suppliers(
  id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT,
  archived INTEGER DEFAULT 0);
@@ -113,6 +114,12 @@ CREATE TABLE IF NOT EXISTS purchases(
 CREATE TABLE IF NOT EXISTS purchase_items(
  id INTEGER PRIMARY KEY, purchase_id INTEGER REFERENCES purchases(id),
  product_id INTEGER, name TEXT, qty INTEGER, cost REAL);
+CREATE TABLE IF NOT EXISTS debt_payments(
+ id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id),
+ day TEXT, amount REAL, method TEXT, note TEXT, username TEXT);
+CREATE TABLE IF NOT EXISTS treasury_movements(
+ id INTEGER PRIMARY KEY, day TEXT, kind TEXT, amount REAL, method TEXT,
+ ref_type TEXT, ref_id INTEGER, username TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS audit_log(
  id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP, username TEXT, action TEXT, details TEXT);
@@ -209,6 +216,20 @@ def _migrate(conn, db_path):
         " WHERE NOT EXISTS (SELECT 1 FROM sale_payments p WHERE p.sale_id=s.id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_sale ON sale_payments(sale_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_returns_sale ON returns(sale_id)")
+    # v5: customer credit (آجل), debt repayments, treasury movements.
+    cust_cols = _columns(conn, "customers")
+    if "credit_limit" not in cust_cols:
+        conn.execute("ALTER TABLE customers ADD COLUMN credit_limit REAL")
+    if "is_walkin" not in cust_cols:
+        conn.execute(
+            "ALTER TABLE customers ADD COLUMN is_walkin INTEGER DEFAULT 0")
+    conn.execute("UPDATE customers SET is_walkin=1 WHERE name='عميل نقدي'")
+    conn.execute("UPDATE customers SET is_walkin=COALESCE(is_walkin,0)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_debt_payments_customer"
+        " ON debt_payments(customer_id)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -263,8 +284,9 @@ def complete_setup(conn, shop_name, activity, currency, admin_username,
             "SELECT COUNT(*) c FROM products").fetchone()["c"] == 0:
         _seed(conn)
     elif conn.execute("SELECT COUNT(*) c FROM customers").fetchone()["c"] == 0:
-        conn.execute("INSERT INTO customers(name,phone,notes) VALUES(?,?,?)",
-                     ("عميل نقدي", "", ""))
+        conn.execute(
+            "INSERT INTO customers(name,phone,notes,is_walkin) VALUES(?,?,?,1)",
+            ("عميل نقدي", "", ""))
     for key, value in [("shop_name", shop_name), ("activity", activity),
                        ("currency", currency), ("setup_complete", "1")]:
         conn.execute(
@@ -293,9 +315,12 @@ def _seed(conn):
     conn.executemany(
         "INSERT INTO products(name,category,size,color,barcode,cost,price,qty,min_qty)"
         " VALUES(?,?,?,?,?,?,?,?,?)", products)
-    conn.executemany("INSERT INTO customers(name,phone,notes) VALUES(?,?,?)",
-                     [("عميل نقدي", "", ""), ("أحمد محمود", "01000000001", ""),
-                      ("سارة علي", "01000000002", "")])
+    conn.executemany(
+        "INSERT INTO customers(name,phone,notes,credit_limit,is_walkin)"
+        " VALUES(?,?,?,?,?)",
+        [("عميل نقدي", "", "", None, 1),
+         ("أحمد محمود", "01000000001", "", 5000, 0),
+         ("سارة علي", "01000000002", "", 3000, 0)])
     conn.executemany("INSERT INTO suppliers(name,phone,notes) VALUES(?,?,?)",
                      [("مورد الملابس الرئيسي", "01000000003", ""),
                       ("مورد قطع الغيار", "01000000004", "")])
@@ -367,9 +392,10 @@ def change_password(conn, username, old_password, new_password):
 # Role permissions: what each role may open/do.
 PERMISSIONS = {
     "مدير": {"dashboard", "pos", "products", "inventory", "parties",
-             "purchases", "reports", "settings", "discount", "returns",
-             "cancel_sale"},
-    "كاشير": {"dashboard", "pos", "products", "inventory", "discount"},
+             "debts", "purchases", "reports", "settings", "discount",
+             "returns", "cancel_sale"},
+    "كاشير": {"dashboard", "pos", "products", "inventory", "discount",
+              "debts"},
 }
 
 
@@ -465,7 +491,8 @@ def calc_discount(conn, subtotal, discount_type, discount_value, role="مدير"
 
 
 def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
-              discount_type="", discount_value=0, payments=None, role="مدير"):
+              discount_type="", discount_value=0, payments=None, role="مدير",
+              allow_over_credit_limit=False):
     """items: [(product_id, qty)]. Deducts stock. Returns (sale_id, total).
 
     payments: optional [(method, amount)] split tender; paid becomes its sum.
@@ -508,6 +535,29 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
         if paid < 0:
             raise ValueError("المبلغ المدفوع لا يمكن أن يكون سالبًا")
         tenders = [(payment, float(paid))]
+    # Credit (آجل): any remaining balance becomes the customer's debt, so
+    # it needs a registered customer — never the walk-in cash customer.
+    remaining_due = round(total - min(paid, total), 2)
+    customer = None
+    if customer_id:
+        customer = conn.execute("SELECT * FROM customers WHERE id=?",
+                                (customer_id,)).fetchone()
+    if remaining_due > 0:
+        if customer is None or customer["is_walkin"]:
+            raise ValueError(
+                "المتبقي آجل لازم يكون على عميل مسجل. "
+                "اختار العميل من القائمة أو ادفع الفاتورة كاملة.")
+        if customer["archived"]:
+            raise ValueError("العميل ده مؤرشف، ما ينفعش ياخد آجل")
+        limit = customer["credit_limit"]
+        if limit is not None and not allow_over_credit_limit:
+            new_balance = round(customer_balance(conn, customer_id)
+                                + remaining_due, 2)
+            if new_balance > limit:
+                raise ValueError(
+                    f"تحذير حد ائتمان: مديونية {customer['name']} هتبقى "
+                    f"{new_balance:,.0f} وحد الائتمان {limit:,.0f}. "
+                    "أكد التجاوز عشان تكمل البيع الآجل.")
     payment_label = " + ".join(m for m, _ in tenders)
     cur = conn.execute(
         "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid,"
@@ -534,7 +584,9 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
     conn.commit()
     audit(conn, cashier, "sale",
           f"#{sale_id} {total:.0f} {payment_label}"
-          + (f" خصم {discount_amount:.0f}" if discount_amount else ""))
+          + (f" خصم {discount_amount:.0f}" if discount_amount else "")
+          + (f" آجل {remaining_due:.0f} على {customer['name']}"
+             if remaining_due > 0 and customer else ""))
     return sale_id, total
 
 
@@ -654,11 +706,223 @@ def make_purchase(conn, items, supplier_id=1):
     return purchase_id, total
 
 
-def add_party(conn, table, name, phone="", notes=""):
-    cur = conn.execute(f"INSERT INTO {table}(name,phone,notes) VALUES(?,?,?)",
-                       (name, phone, notes))
+def add_party(conn, table, name, phone="", notes="", credit_limit=None):
+    if table not in ("customers", "suppliers"):
+        raise ValueError("جدول غير معروف")
+    if credit_limit is not None and credit_limit < 0:
+        raise ValueError("حد الائتمان لا يمكن أن يكون سالبًا")
+    if table == "customers":
+        cur = conn.execute(
+            "INSERT INTO customers(name,phone,notes,credit_limit)"
+            " VALUES(?,?,?,?)", (name, phone, notes, credit_limit))
+    else:
+        cur = conn.execute(f"INSERT INTO {table}(name,phone,notes) VALUES(?,?,?)",
+                           (name, phone, notes))
     conn.commit()
     return cur.lastrowid
+
+
+def set_credit_limit(conn, customer_id, credit_limit):
+    """credit_limit=None means no limit; a number caps the customer's debt."""
+    if credit_limit is not None and credit_limit < 0:
+        raise ValueError("حد الائتمان لا يمكن أن يكون سالبًا")
+    conn.execute("UPDATE customers SET credit_limit=? WHERE id=?",
+                 (credit_limit, customer_id))
+    conn.commit()
+
+
+# ---------- Customer credit / debts (آجل) ----------
+def customer_balance(conn, customer_id):
+    """What the customer owes now.
+
+    Active invoice totals, minus returns on them, minus amounts paid at
+    the till, minus later debt repayments. Walk-in cash customer: always 0.
+    """
+    cust = conn.execute("SELECT is_walkin FROM customers WHERE id=?",
+                        (customer_id,)).fetchone()
+    if cust is None or cust["is_walkin"]:
+        return 0.0
+    row = conn.execute(
+        "SELECT"
+        " COALESCE((SELECT SUM(total) FROM sales WHERE customer_id=?"
+        "  AND COALESCE(status,?)!=?),0)"
+        " - COALESCE((SELECT SUM(r.total) FROM returns r JOIN sales s"
+        "  ON s.id=r.sale_id WHERE s.customer_id=?"
+        "  AND COALESCE(s.status,?)!=?),0)"
+        " - COALESCE((SELECT SUM(p.amount) FROM sale_payments p"
+        "  JOIN sales s ON s.id=p.sale_id WHERE s.customer_id=?"
+        "  AND COALESCE(s.status,?)!=?),0)"
+        " - COALESCE((SELECT SUM(amount) FROM debt_payments"
+        "  WHERE customer_id=?),0) AS balance",
+        (customer_id, SALE_ACTIVE, SALE_CANCELLED,
+         customer_id, SALE_ACTIVE, SALE_CANCELLED,
+         customer_id, SALE_ACTIVE, SALE_CANCELLED,
+         customer_id)).fetchone()
+    return round(row["balance"] or 0.0, 2)
+
+
+def _oldest_unpaid_day(conn, customer_id):
+    """FIFO: apply all credits to oldest net invoices; return the day of
+    the oldest invoice still (partly) unpaid, or None."""
+    sales = conn.execute(
+        "SELECT s.day, s.total - COALESCE((SELECT SUM(total) FROM returns r"
+        " WHERE r.sale_id=s.id),0) AS net FROM sales s"
+        " WHERE s.customer_id=? AND COALESCE(s.status,?)!=?"
+        " ORDER BY s.day, s.id",
+        (customer_id, SALE_ACTIVE, SALE_CANCELLED)).fetchall()
+    credits = conn.execute(
+        "SELECT COALESCE((SELECT SUM(p.amount) FROM sale_payments p"
+        " JOIN sales s ON s.id=p.sale_id WHERE s.customer_id=?"
+        " AND COALESCE(s.status,?)!=?),0)"
+        " + COALESCE((SELECT SUM(amount) FROM debt_payments"
+        " WHERE customer_id=?),0) AS c",
+        (customer_id, SALE_ACTIVE, SALE_CANCELLED, customer_id)).fetchone()["c"]
+    for s in sales:
+        net = round(s["net"] or 0, 2)
+        if credits >= net:
+            credits = round(credits - net, 2)
+        else:
+            return s["day"]
+    return None
+
+
+def debt_alert_days(conn):
+    try:
+        return max(1, int(float(get_setting(conn, "debt_alert_days", "30"))))
+    except ValueError:
+        return 30
+
+
+def list_debts(conn, search=""):
+    """Every registered customer with balance, limit, last movement and
+    age of the oldest unpaid invoice. Biggest debt first."""
+    q = f"%{search}%"
+    rows = conn.execute(
+        "SELECT * FROM customers WHERE COALESCE(is_walkin,0)=0"
+        " AND (name LIKE ? OR COALESCE(phone,'') LIKE ?)", (q, q)).fetchall()
+    today = date.today()
+    out = []
+    for c in rows:
+        balance = customer_balance(conn, c["id"])
+        last = conn.execute(
+            "SELECT MAX(day) d FROM ("
+            " SELECT day FROM sales WHERE customer_id=?"
+            " UNION ALL SELECT day FROM debt_payments WHERE customer_id=?"
+            " UNION ALL SELECT r.day FROM returns r JOIN sales s"
+            "  ON s.id=r.sale_id WHERE s.customer_id=?)",
+            (c["id"], c["id"], c["id"])).fetchone()["d"]
+        oldest = _oldest_unpaid_day(conn, c["id"]) if balance > 0 else None
+        age = None
+        if oldest:
+            try:
+                age = (today - date.fromisoformat(oldest)).days
+            except ValueError:
+                age = None
+        out.append({**dict(c), "balance": balance, "last_movement": last,
+                    "oldest_unpaid_day": oldest, "oldest_age_days": age,
+                    "over_limit": bool(c["credit_limit"] is not None
+                                       and balance > c["credit_limit"])})
+    out.sort(key=lambda d: (-d["balance"], d["name"]))
+    return out
+
+
+def old_debts(conn):
+    """Customers whose oldest unpaid invoice passed the alert age."""
+    limit_days = debt_alert_days(conn)
+    return [d for d in list_debts(conn)
+            if d["balance"] > 0 and (d["oldest_age_days"] or 0) >= limit_days]
+
+
+def record_debt_payment(conn, customer_id, amount, method="كاش", note="",
+                        username="admin"):
+    """Collect a repayment: lowers the debt, hits treasury + audit."""
+    cust = conn.execute("SELECT * FROM customers WHERE id=?",
+                        (customer_id,)).fetchone()
+    if cust is None or cust["is_walkin"]:
+        raise ValueError("السداد لازم يكون على عميل مسجل")
+    if method not in PAYMENT_METHODS:
+        raise ValueError(f"طريقة دفع غير معروفة: {method}")
+    if amount is None or amount <= 0:
+        raise ValueError("مبلغ السداد لازم يكون أكبر من صفر")
+    amount = round(float(amount), 2)
+    balance = customer_balance(conn, customer_id)
+    if balance <= 0:
+        raise ValueError(f"{cust['name']} ما عليهوش مديونية")
+    if amount > balance:
+        raise ValueError(
+            f"مبلغ السداد أكبر من المديونية ({balance:,.0f}). "
+            "اكتب مبلغ السداد الصح.")
+    day = date.today().isoformat()
+    cur = conn.execute(
+        "INSERT INTO debt_payments(customer_id,day,amount,method,note,username)"
+        " VALUES(?,?,?,?,?,?)",
+        (customer_id, day, amount, method, note or "", username))
+    payment_id = cur.lastrowid
+    conn.execute(
+        "INSERT INTO treasury_movements(day,kind,amount,method,ref_type,"
+        "ref_id,username,note) VALUES(?,?,?,?,?,?,?,?)",
+        (day, "debt_payment", amount, method, "debt_payment", payment_id,
+         username, f"سداد من {cust['name']}" + (f" — {note}" if note else "")))
+    conn.commit()
+    audit(conn, username, "debt_payment",
+          f"سداد {amount:.0f} {method} من {cust['name']}"
+          f" — المتبقي {balance - amount:.0f}"
+          + (f" — {note}" if note else ""))
+    return payment_id, round(balance - amount, 2)
+
+
+def customer_statement(conn, customer_id):
+    """Chronological ledger: invoices, till payments, returns, repayments,
+    with a running balance (positive = customer owes the shop)."""
+    cust = conn.execute("SELECT * FROM customers WHERE id=?",
+                        (customer_id,)).fetchone()
+    if cust is None:
+        raise ValueError("العميل غير موجود")
+    entries = []
+    for s in conn.execute(
+            "SELECT * FROM sales WHERE customer_id=?"
+            " AND COALESCE(status,?)!=? ORDER BY day,id",
+            (customer_id, SALE_ACTIVE, SALE_CANCELLED)):
+        entries.append({"day": s["day"], "sort": (s["day"], 0, s["id"]),
+                        "kind": "فاتورة", "ref": s["id"],
+                        "desc": f"فاتورة رقم {s['id']}",
+                        "debit": round(s["total"] or 0, 2), "credit": 0.0})
+        for p in conn.execute(
+                "SELECT * FROM sale_payments WHERE sale_id=? ORDER BY id",
+                (s["id"],)):
+            if p["amount"]:
+                entries.append({
+                    "day": s["day"], "sort": (s["day"], 1, p["id"]),
+                    "kind": "دفع", "ref": s["id"],
+                    "desc": f"دفع {p['method']} مع فاتورة {s['id']}",
+                    "debit": 0.0, "credit": round(p["amount"], 2)})
+    for r in conn.execute(
+            "SELECT r.* FROM returns r JOIN sales s ON s.id=r.sale_id"
+            " WHERE s.customer_id=? AND COALESCE(s.status,?)!=?"
+            " ORDER BY r.day,r.id",
+            (customer_id, SALE_ACTIVE, SALE_CANCELLED)):
+        entries.append({"day": r["day"], "sort": (r["day"], 2, r["id"]),
+                        "kind": "مرتجع", "ref": r["sale_id"],
+                        "desc": f"مرتجع من فاتورة {r['sale_id']}",
+                        "debit": 0.0, "credit": round(r["total"] or 0, 2)})
+    for p in conn.execute(
+            "SELECT * FROM debt_payments WHERE customer_id=? ORDER BY day,id",
+            (customer_id,)):
+        entries.append({"day": p["day"], "sort": (p["day"], 3, p["id"]),
+                        "kind": "سداد", "ref": p["id"],
+                        "desc": f"سداد {p['method']}"
+                                + (f" — {p['note']}" if p["note"] else ""),
+                        "debit": 0.0, "credit": round(p["amount"], 2)})
+    entries.sort(key=lambda e: e["sort"])
+    balance = 0.0
+    for e in entries:
+        balance = round(balance + e["debit"] - e["credit"], 2)
+        e["balance"] = balance
+        del e["sort"]
+    return {"customer": dict(cust), "entries": entries,
+            "balance": customer_balance(conn, customer_id),
+            "currency": get_setting(conn, "currency", "ج.م") or "ج.م",
+            "shop_name": get_setting(conn, "shop_name", "محلي") or "محلي"}
 
 
 def list_parties(conn, table):
@@ -694,11 +958,20 @@ def dashboard(conn):
     recent = [dict(r) for r in conn.execute(
         "SELECT s.*, c.name customer FROM sales s LEFT JOIN customers c"
         " ON c.id=s.customer_id ORDER BY s.id DESC LIMIT 8")]
+    debts = list_debts(conn)
+    owing = [d for d in debts if d["balance"] > 0]
+    collected = conn.execute(
+        "SELECT COALESCE(SUM(amount),0) t FROM debt_payments WHERE day=?",
+        (today,)).fetchone()["t"]
     return {"today_total": row["t"] - ret["t"],
             "today_profit": row["p"] - ret["p"], "today_count": row["c"],
             "today_returns": ret["t"],
             "stock_value": stock["v"], "product_count": stock["c"],
-            "week": week, "recent": recent, "low": low_stock(conn)}
+            "week": week, "recent": recent, "low": low_stock(conn),
+            "total_debt": round(sum(d["balance"] for d in owing), 2),
+            "debt_customers": len(owing),
+            "old_debts": old_debts(conn),
+            "today_debt_collected": collected}
 
 
 def reports(conn):
@@ -715,10 +988,12 @@ def reports(conn):
         "SELECT COUNT(*) c FROM sales WHERE status=?",
         (SALE_CANCELLED,)).fetchone()["c"]
     by_payment = [dict(r) for r in conn.execute(
-        "SELECT p.method AS payment, SUM(p.amount) t,"
-        " COUNT(DISTINCT p.sale_id) c FROM sale_payments p"
+        "SELECT method AS payment, SUM(amount) t, COUNT(*) c FROM ("
+        " SELECT p.method AS method, p.amount AS amount FROM sale_payments p"
         " JOIN sales s ON s.id=p.sale_id"
-        " WHERE COALESCE(s.status,?)!=? GROUP BY p.method ORDER BY t DESC",
+        " WHERE COALESCE(s.status,?)!=?"
+        " UNION ALL SELECT method, amount FROM debt_payments)"
+        " GROUP BY method ORDER BY t DESC",
         (SALE_ACTIVE, SALE_CANCELLED))]
     top = [dict(r) for r in conn.execute(
         "SELECT name, SUM(q) q, SUM(t) t FROM ("
@@ -744,7 +1019,12 @@ def reports(conn):
             "discount_total": totals["d"], "returns_total": ret["t"],
             "returns_count": ret["c"], "cancelled_count": cancelled,
             "by_payment": by_payment, "top": top, "sales": sales,
-            "returns": returns, "purchases": purchases}
+            "returns": returns, "purchases": purchases,
+            "total_debt": round(sum(d["balance"] for d in list_debts(conn)
+                                    if d["balance"] > 0), 2),
+            "debt_collected": conn.execute(
+                "SELECT COALESCE(SUM(amount),0) t FROM debt_payments"
+            ).fetchone()["t"]}
 
 
 def get_setting(conn, key, default=""):
@@ -805,6 +1085,9 @@ def receipt_data(conn, sale_id):
         "items_total": sum(i["line_total"] for i in items),
         "total": total, "paid": paid, "change": max(0.0, paid - total),
         "remaining": max(0.0, total - paid),
+        "customer_id": sale["customer_id"],
+        "customer_balance": (customer_balance(conn, sale["customer_id"])
+                             if sale["customer_id"] else 0.0),
     }
 
 
@@ -842,7 +1125,10 @@ def receipt_text(data):
     if data["change"] > 0:
         lines.append(f"الباقي: {_fmt(data['change'])} {cur}")
     if data["remaining"] > 0:
-        lines.append(f"المتبقي: {_fmt(data['remaining'])} {cur}")
+        lines.append(f"المتبقي آجل: {_fmt(data['remaining'])} {cur}")
+        if data.get("customer_balance"):
+            lines.append(
+                f"إجمالي مديونية العميل: {_fmt(data['customer_balance'])} {cur}")
     lines += ["-" * 32, data["thanks"], "SISTMAWY"]
     return "\n".join(lines)
 
@@ -870,7 +1156,10 @@ def receipt_html(data):
     if data["change"] > 0:
         extra += f"<div>الباقي: <b>{_fmt(data['change'])} {cur}</b></div>"
     if data["remaining"] > 0:
-        extra += f"<div>المتبقي: <b>{_fmt(data['remaining'])} {cur}</b></div>"
+        extra += f"<div>المتبقي آجل: <b>{_fmt(data['remaining'])} {cur}</b></div>"
+        if data.get("customer_balance"):
+            extra += (f"<div>إجمالي مديونية العميل: "
+                      f"<b>{_fmt(data['customer_balance'])} {cur}</b></div>")
     contact = ""
     if data["shop_address"]:
         contact += f"<div>{e(data['shop_address'])}</div>"
@@ -897,3 +1186,102 @@ td {{ padding:2px 0; }} .total {{ font-size:13pt; font-weight:bold; }}
 <div class="center">{e(data['thanks'])}</div>
 <div class="center" style="font-size:8pt;">SISTMAWY</div>
 </body></html>"""
+
+
+# ---------- Debt repayment receipt + customer statement ----------
+def repayment_data(conn, payment_id):
+    p = conn.execute(
+        "SELECT d.*, c.name customer FROM debt_payments d"
+        " LEFT JOIN customers c ON c.id=d.customer_id WHERE d.id=?",
+        (payment_id,)).fetchone()
+    if p is None:
+        raise ValueError("إيصال السداد غير موجود")
+    return {
+        "shop_name": get_setting(conn, "shop_name", "محلي") or "محلي",
+        "shop_phone": get_setting(conn, "shop_phone", ""),
+        "currency": get_setting(conn, "currency", "ج.م") or "ج.م",
+        "payment_id": p["id"], "day": p["day"], "customer": p["customer"],
+        "amount": p["amount"], "method": p["method"], "note": p["note"] or "",
+        "username": p["username"] or "-",
+        "balance_after": customer_balance(conn, p["customer_id"]),
+    }
+
+
+def repayment_text(data):
+    cur = data["currency"]
+    lines = [data["shop_name"], "إيصال سداد آجل", "-" * 32,
+             f"رقم الإيصال: {data['payment_id']}",
+             f"التاريخ: {data['day']}",
+             f"العميل: {data['customer']}",
+             f"المبلغ المسدد: {_fmt(data['amount'])} {cur}",
+             f"طريقة الدفع: {data['method']}"]
+    if data["note"]:
+        lines.append(f"ملحوظة: {data['note']}")
+    lines += [f"المتبقي على العميل: {_fmt(data['balance_after'])} {cur}",
+              "-" * 32, "شكرًا، نورتونا", "SISTMAWY"]
+    return "\n".join(lines)
+
+
+def _doc_html(title, body):
+    return f"""<html dir="rtl"><head><meta charset="utf-8"><style>
+body {{ font-family:'Cairo','Segoe UI'; font-size:11pt; color:#000; }}
+.center {{ text-align:center; }} .shop {{ font-size:16pt; font-weight:bold; }}
+hr {{ border:none; border-top:1px dashed #000; }}
+table {{ width:100%; border-collapse:collapse; }}
+td {{ padding:2px 0; }} .total {{ font-size:13pt; font-weight:bold; }}
+</style></head><body>{body}</body></html>"""
+
+
+def repayment_html(data):
+    import html as _html
+    e = _html.escape
+    cur = e(data["currency"])
+    note = f"<div>ملحوظة: {e(data['note'])}</div>" if data["note"] else ""
+    return _doc_html("إيصال سداد", f"""
+<div class="center shop">{e(data['shop_name'])}</div>
+<div class="center"><b>إيصال سداد آجل</b></div><hr>
+<div>رقم الإيصال: <b>{data['payment_id']}</b></div>
+<div>التاريخ: {e(str(data['day']))}</div>
+<div>العميل: {e(str(data['customer']))}</div><hr>
+<div class="total">المبلغ المسدد: {_fmt(data['amount'])} {cur}</div>
+<div>طريقة الدفع: {e(str(data['method']))}</div>{note}
+<div>المتبقي على العميل: <b>{_fmt(data['balance_after'])} {cur}</b></div><hr>
+<div class="center">شكرًا، نورتونا</div>
+<div class="center" style="font-size:8pt;">SISTMAWY</div>""")
+
+
+def statement_text(stmt):
+    cur = stmt["currency"]
+    c = stmt["customer"]
+    lines = [stmt["shop_name"], f"كشف حساب: {c['name']}", "-" * 32]
+    for e in stmt["entries"]:
+        amount = e["debit"] or e["credit"]
+        sign = "+" if e["debit"] else "-"
+        lines.append(f"{e['day']} {e['desc']}: {sign}{_fmt(amount)}"
+                     f" | الرصيد {_fmt(e['balance'])} {cur}")
+    lines += ["-" * 32,
+              f"الرصيد المستحق: {_fmt(stmt['balance'])} {cur}", "SISTMAWY"]
+    return "\n".join(lines)
+
+
+def statement_html(stmt):
+    import html as _html
+    e = _html.escape
+    cur = e(stmt["currency"])
+    c = stmt["customer"]
+    rows = "".join(
+        f"<tr><td>{e(x['day'])}</td><td>{e(x['desc'])}</td>"
+        f"<td align='center'>{_fmt(x['debit']) if x['debit'] else '-'}</td>"
+        f"<td align='center'>{_fmt(x['credit']) if x['credit'] else '-'}</td>"
+        f"<td align='left'>{_fmt(x['balance'])}</td></tr>"
+        for x in stmt["entries"])
+    phone = f"<div>موبايل: {e(c['phone'])}</div>" if c.get("phone") else ""
+    return _doc_html("كشف حساب", f"""
+<div class="center shop">{e(stmt['shop_name'])}</div>
+<div class="center"><b>كشف حساب عميل</b></div><hr>
+<div>العميل: <b>{e(c['name'])}</b></div>{phone}<hr>
+<table><tr><td><b>اليوم</b></td><td><b>الحركة</b></td>
+<td align='center'><b>عليه</b></td><td align='center'><b>له</b></td>
+<td align='left'><b>الرصيد</b></td></tr>{rows}</table><hr>
+<div class="total">الرصيد المستحق: {_fmt(stmt['balance'])} {cur}</div>
+<div class="center" style="font-size:8pt;">SISTMAWY</div>""")

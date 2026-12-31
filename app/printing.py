@@ -42,6 +42,38 @@ def _document(data):
     return doc
 
 
+def _html_document(html):
+    doc = QTextDocument()
+    doc.setHtml(html)
+    return doc
+
+
+def print_html(conn, html, audit_action="document_printed", details=""):
+    """Print any 80mm HTML document (repayment receipt, statement)."""
+    name = core.get_setting(conn, "printer_name", "")
+    printer = _make_printer(name)
+    _html_document(html).print_(printer)
+    core.audit(conn, "print", audit_action, details)
+    return name or default_printer_name()
+
+
+def preview_html(parent, conn, html, title):
+    printer = _make_printer(core.get_setting(conn, "printer_name", ""))
+    dialog = QPrintPreviewDialog(printer, parent)
+    dialog.setWindowTitle(title)
+    dialog.paintRequested.connect(lambda p: _html_document(html).print_(p))
+    dialog.exec()
+
+
+def save_html_pdf(conn, html, path, audit_action="document_pdf"):
+    printer = _make_printer()
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    printer.setOutputFileName(path)
+    _html_document(html).print_(printer)
+    core.audit(conn, "print", audit_action, path)
+    return path
+
+
 def preview_receipt(parent, conn, sale_id):
     """Print preview dialog; user can print from inside it."""
     data = core.receipt_data(conn, sale_id)

@@ -136,11 +136,15 @@ def test_receipt_data_change_and_remaining():
     assert "محل النور" in text and "الباقي" in text and "شكرًا" in text
     html = core.receipt_html(d)
     assert 'dir="rtl"' in html and p["name"] in html
-    # Underpaid: remaining shown, no change.
-    sid2, total2 = core.make_sale(conn, [(p["id"], 1)], "كاش", paid=10)
+    # Underpaid on a registered customer: remaining shown as آجل.
+    ahmed = [c for c in core.list_parties(conn, "customers")
+             if c["name"] == "أحمد محمود"][0]
+    sid2, total2 = core.make_sale(conn, [(p["id"], 1)], "كاش",
+                                  customer_id=ahmed["id"], paid=10)
     d2 = core.receipt_data(conn, sid2)
     assert d2["remaining"] == total2 - 10 and d2["change"] == 0
-    assert "المتبقي" in core.receipt_text(d2)
+    assert "المتبقي آجل" in core.receipt_text(d2)
+    assert d2["customer_balance"] == total2 - 10
     # Default paid = total exactly.
     sid3, total3 = core.make_sale(conn, [(p["id"], 1)], "كارت")
     d3 = core.receipt_data(conn, sid3)
@@ -210,9 +214,11 @@ def test_split_payment_change_and_remaining():
     assert "دفع كارت" in core.receipt_text(d)
     by = {x["payment"]: x["t"] for x in core.reports(conn)["by_payment"]}
     assert by["كارت"] >= 300
-    # Underpaid split leaves a remaining balance.
+    # Underpaid split on a registered customer leaves a debt balance.
+    ahmed = [c for c in core.list_parties(conn, "customers")
+             if c["name"] == "أحمد محمود"][0]
     sid2, total2 = core.make_sale(
-        conn, [(p["id"], 1)], "كاش",
+        conn, [(p["id"], 1)], "كاش", customer_id=ahmed["id"],
         payments=[("كاش", 100), ("محفظة", 100)])
     d2 = core.receipt_data(conn, sid2)
     assert d2["remaining"] == total2 - 200 and d2["change"] == 0
@@ -337,11 +343,198 @@ def test_migration_v3_to_v4_backfills_payments():
     old.execute("PRAGMA user_version=3")
     old.commit(); old.close()
     conn = core.init_db(path, seed=False)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     d = core.receipt_data(conn, 1)
     assert d["subtotal"] == 40 and d["discount_amount"] == 0
     assert d["payments"] == [{"method": "كاش", "amount": 40}]  # change capped
     assert d["change"] == 10 and d["status"] == core.SALE_ACTIVE
     assert core.reports(conn)["total"] == 40
+    assert any(b.startswith("before-migration")
+               for b in os.listdir(os.path.join(folder, "backups")))
+
+def _customer(conn, name="أحمد محمود"):
+    return [c for c in core.list_parties(conn, "customers")
+            if c["name"] == name][0]
+
+def test_credit_sale_requires_registered_customer_and_limit():
+    conn = fresh()
+    p = [x for x in core.list_products(conn) if x["barcode"] == "1001"][0]
+    # Walk-in cash customer cannot leave a remaining balance.
+    try:
+        core.make_sale(conn, [(p["id"], 1)], "كاش", paid=100)
+        raise AssertionError("walk-in credit must fail")
+    except ValueError as e:
+        assert "عميل مسجل" in str(e)
+    ahmed = _customer(conn)
+    assert ahmed["credit_limit"] == 5000
+    sid, total = core.make_sale(conn, [(p["id"], 2)], "كاش",
+                                customer_id=ahmed["id"], paid=200)
+    assert total == 700
+    assert core.customer_balance(conn, ahmed["id"]) == 500
+    # Over the credit limit: refused unless explicitly confirmed.
+    core.set_credit_limit(conn, ahmed["id"], 600)
+    try:
+        core.make_sale(conn, [(p["id"], 1)], "كاش",
+                       customer_id=ahmed["id"], paid=0)
+        raise AssertionError("over-limit credit must warn")
+    except ValueError as e:
+        assert "حد ائتمان" in str(e)
+    core.make_sale(conn, [(p["id"], 1)], "كاش", customer_id=ahmed["id"],
+                   paid=0, allow_over_credit_limit=True)
+    assert core.customer_balance(conn, ahmed["id"]) == 850
+    debts = core.list_debts(conn)
+    assert debts[0]["id"] == ahmed["id"] and debts[0]["balance"] == 850
+    assert debts[0]["over_limit"] and debts[0]["last_movement"]
+
+def test_debt_repayment_statement_and_receipt():
+    conn = fresh()
+    p = [x for x in core.list_products(conn) if x["barcode"] == "1001"][0]
+    ahmed = _customer(conn)
+    sid, _ = core.make_sale(conn, [(p["id"], 2)], "كاش",
+                            customer_id=ahmed["id"], paid=200)
+    assert core.customer_balance(conn, ahmed["id"]) == 500
+    for bad in (0, -5, 501):
+        try:
+            core.record_debt_payment(conn, ahmed["id"], bad)
+            raise AssertionError("bad repayment must fail")
+        except ValueError:
+            pass
+    pid, remaining = core.record_debt_payment(
+        conn, ahmed["id"], 300, "محفظة", "دفعة أولى", username="admin")
+    assert remaining == 200
+    assert core.customer_balance(conn, ahmed["id"]) == 200
+    # Treasury + audit recorded; reports count the collection by method.
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM treasury_movements"
+        " WHERE kind='debt_payment' AND amount=300").fetchone()["c"] == 1
+    assert conn.execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE action='debt_payment'"
+    ).fetchone()["c"] == 1
+    by = {x["payment"]: x["t"] for x in core.reports(conn)["by_payment"]}
+    assert by["محفظة"] >= 300
+    assert core.dashboard(conn)["today_debt_collected"] == 300
+    assert core.dashboard(conn)["total_debt"] == 200
+    # Statement ledger with running balance.
+    stmt = core.customer_statement(conn, ahmed["id"])
+    assert stmt["balance"] == 200
+    kinds = [e["kind"] for e in stmt["entries"]]
+    assert kinds == ["فاتورة", "دفع", "سداد"], kinds
+    assert [e["balance"] for e in stmt["entries"]] == [700, 500, 200]
+    assert "كشف حساب" in core.statement_text(stmt)
+    assert 'dir="rtl"' in core.statement_html(stmt)
+    # Repayment receipt.
+    data = core.repayment_data(conn, pid)
+    assert data["amount"] == 300 and data["balance_after"] == 200
+    assert "إيصال سداد" in core.repayment_text(data)
+    assert "إيصال سداد" in core.repayment_html(data)
+    # Full repayment clears the debt; paying again is refused.
+    core.record_debt_payment(conn, ahmed["id"], 200, "كاش")
+    assert core.customer_balance(conn, ahmed["id"]) == 0
+    try:
+        core.record_debt_payment(conn, ahmed["id"], 10)
+        raise AssertionError("no debt, no repayment")
+    except ValueError:
+        pass
+
+def test_return_and_cancel_reduce_customer_debt():
+    conn = fresh()
+    p = [x for x in core.list_products(conn) if x["barcode"] == "1001"][0]
+    ahmed = _customer(conn)
+    sid, _ = core.make_sale(conn, [(p["id"], 2)], "كاش",
+                            customer_id=ahmed["id"], paid=0)
+    assert core.customer_balance(conn, ahmed["id"]) == 700
+    item = core.sale_items_of(conn, sid)[0]
+    core.return_sale(conn, sid, [(item["id"], 1)])
+    assert core.customer_balance(conn, ahmed["id"]) == 350
+    sid2, _ = core.make_sale(conn, [(p["id"], 1)], "كاش",
+                             customer_id=ahmed["id"], paid=0)
+    assert core.customer_balance(conn, ahmed["id"]) == 700
+    core.cancel_sale(conn, sid2)
+    assert core.customer_balance(conn, ahmed["id"]) == 350
+
+def test_old_debt_alert_and_search_sort():
+    from datetime import date, timedelta
+    conn = fresh()
+    p = [x for x in core.list_products(conn) if x["barcode"] == "1001"][0]
+    ahmed = _customer(conn)
+    sara = _customer(conn, "سارة علي")
+    sid, _ = core.make_sale(conn, [(p["id"], 1)], "كاش",
+                            customer_id=ahmed["id"], paid=0)
+    core.make_sale(conn, [(p["id"], 2)], "كاش",
+                   customer_id=sara["id"], paid=0)
+    old_day = (date.today() - timedelta(days=45)).isoformat()
+    conn.execute("UPDATE sales SET day=? WHERE id=?", (old_day, sid))
+    conn.commit()
+    debts = core.list_debts(conn)
+    assert debts[0]["name"] == "سارة علي"  # biggest first
+    assert [d["name"] for d in core.list_debts(conn, "أحمد")] == ["أحمد محمود"]
+    old = core.old_debts(conn)
+    assert [d["name"] for d in old] == ["أحمد محمود"]
+    assert old[0]["oldest_age_days"] == 45
+    assert core.dashboard(conn)["old_debts"][0]["name"] == "أحمد محمود"
+    core.set_setting(conn, "debt_alert_days", "60")
+    assert core.old_debts(conn) == []
+
+def test_migration_v4_to_v5_credit_columns():
+    import sqlite3
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "data", "sistmawy.db")
+    os.makedirs(os.path.dirname(path))
+    old = sqlite3.connect(path)
+    old.executescript("""
+    CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT UNIQUE,
+     password_hash TEXT, role TEXT, failed_attempts INTEGER DEFAULT 0,
+     locked_until TEXT);
+    CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT, category TEXT,
+     size TEXT, color TEXT, barcode TEXT UNIQUE, cost REAL, price REAL,
+     qty INTEGER, min_qty INTEGER DEFAULT 5, archived INTEGER DEFAULT 0);
+    CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT, phone TEXT,
+     notes TEXT, archived INTEGER DEFAULT 0);
+    CREATE TABLE suppliers(id INTEGER PRIMARY KEY, name TEXT, phone TEXT,
+     notes TEXT, archived INTEGER DEFAULT 0);
+    CREATE TABLE sales(id INTEGER PRIMARY KEY, day TEXT, customer_id INTEGER,
+     payment TEXT, total REAL, profit REAL, cashier TEXT, paid REAL,
+     subtotal REAL, discount_type TEXT DEFAULT '',
+     discount_value REAL DEFAULT 0, discount_amount REAL DEFAULT 0,
+     status TEXT DEFAULT 'مكتملة', cancelled_by TEXT, cancelled_at TEXT,
+     cancel_reason TEXT);
+    CREATE TABLE sale_items(id INTEGER PRIMARY KEY, sale_id INTEGER,
+     product_id INTEGER, name TEXT, qty INTEGER, price REAL, cost REAL,
+     returned_qty INTEGER DEFAULT 0);
+    CREATE TABLE sale_payments(id INTEGER PRIMARY KEY, sale_id INTEGER,
+     method TEXT, amount REAL);
+    CREATE TABLE returns(id INTEGER PRIMARY KEY, sale_id INTEGER, day TEXT,
+     total REAL, profit REAL, username TEXT, reason TEXT);
+    CREATE TABLE return_items(id INTEGER PRIMARY KEY, return_id INTEGER,
+     sale_item_id INTEGER, product_id INTEGER, name TEXT, qty INTEGER,
+     price REAL, cost REAL);
+    CREATE TABLE purchases(id INTEGER PRIMARY KEY, day TEXT,
+     supplier_id INTEGER, total REAL);
+    CREATE TABLE purchase_items(id INTEGER PRIMARY KEY, purchase_id INTEGER,
+     product_id INTEGER, name TEXT, qty INTEGER, cost REAL);
+    CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE audit_log(id INTEGER PRIMARY KEY,
+     ts TEXT DEFAULT CURRENT_TIMESTAMP, username TEXT, action TEXT,
+     details TEXT);
+    """)
+    old.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                ("admin", core.hash_pw("admin123"), "مدير"))
+    old.execute("INSERT INTO customers(name,phone,notes) VALUES('عميل نقدي','','')")
+    old.execute("INSERT INTO customers(name,phone,notes)"
+                " VALUES('عميل آجل','0100','')")
+    old.execute("INSERT INTO products(name,category,size,color,barcode,cost,"
+                "price,qty) VALUES('قديم','عام','-','-','9001',10,20,7)")
+    # Old underpaid invoice on the registered customer = existing debt.
+    old.execute("INSERT INTO sales(day,customer_id,payment,total,profit,"
+                "cashier,paid,subtotal,status) VALUES"
+                "('2026-12-01',2,'كاش',100,50,'admin',40,100,'مكتملة')")
+    old.execute("INSERT INTO sale_payments(sale_id,method,amount)"
+                " VALUES(1,'كاش',40)")
+    old.execute("PRAGMA user_version=4")
+    old.commit(); old.close()
+    conn = core.init_db(path, seed=False)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert core.customer_balance(conn, 2) == 60  # old debt carried over
+    assert core.customer_balance(conn, 1) == 0   # walk-in never owes
     assert any(b.startswith("before-migration")
                for b in os.listdir(os.path.join(folder, "backups")))
