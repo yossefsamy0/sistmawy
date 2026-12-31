@@ -17,6 +17,8 @@ from . import printing
 BASE = paths.resource_dir()
 ICON = paths.resource_path("SISTMAWY.ico")
 LOGO = paths.resource_path("assets", "logo.png")
+if not os.path.exists(LOGO):  # older copies shipped it next to main.py
+    LOGO = paths.resource_path("logo.png")
 
 def logo_label(size):
     lab = QLabel()
@@ -242,6 +244,11 @@ class MainWindow(QMainWindow):
                          self.page_purchases, self.page_reports,
                          self.page_settings]
         self.page_widgets = [None] * len(self.PAGES)
+        # One placeholder per page: without them insertWidget(5) on a
+        # 1-page stack appends at index 1 and setCurrentIndex(5) is a
+        # no-op, so jumping to a non-adjacent page kept the old page.
+        for _ in self.PAGES:
+            self.stack.addWidget(QWidget())
         lay.addWidget(sidebar)
         lay.addWidget(self.stack, 1)
         self.show_page(0)
@@ -250,11 +257,14 @@ class MainWindow(QMainWindow):
         for i, b in enumerate(self.nav_buttons):
             b.setChecked(i == idx)
         widget = self.builders[idx]()
-        if self.page_widgets[idx] is not None:
-            self.stack.removeWidget(self.page_widgets[idx])
-        self.page_widgets[idx] = widget
+        old = self.stack.widget(idx)
         self.stack.insertWidget(idx, widget)
+        self.stack.removeWidget(old)
+        old.deleteLater()
+        self.page_widgets[idx] = widget
         self.stack.setCurrentIndex(idx)
+        if idx == 1 and hasattr(self, "pos_search"):
+            self.pos_search.setFocus()  # scanner-ready on POS open
 
     def page_wrap(self, title):
         w = QWidget()
@@ -296,6 +306,12 @@ class MainWindow(QMainWindow):
                 f"{x['name']} عليه {money(x['balance'])}"
                 f" من {x['oldest_age_days']} يوم"
                 for x in d["old_debts"])))
+        if d.get("expiring"):
+            lay.addWidget(QLabel("تنبيه صلاحية: " + "، ".join(
+                f"{p['name']} "
+                + (f"انتهت من {-p['days_left']} يوم" if p["expired"]
+                   else f"تنتهي بعد {p['days_left']} يوم")
+                + f" ({p['expiry_date']})" for p in d["expiring"])))
         if d["low"]:
             lay.addWidget(QLabel("تنبيه نقص مخزون: " + "، ".join(
                 f"{p['name']} ({p['qty']})" for p in d["low"])))
@@ -314,13 +330,16 @@ class MainWindow(QMainWindow):
         w, lay = self.page_wrap("نقطة البيع POS")
         body = QHBoxLayout()
         left = QVBoxLayout()
-        self.pos_search = QLineEdit(placeholderText="ابحث بالاسم أو الباركود…")
+        self.pos_search = QLineEdit(
+            placeholderText="ابحث بالاسم أو امسح الباركود بالاسكانر…")
         self.pos_search.textChanged.connect(self.refresh_pos_products)
+        self.pos_search.returnPressed.connect(self.pos_scan_barcode)
         self.pos_table = make_table(["المنتج", "مقاس/لون", "السعر", "المخزون"])
         self.pos_table.cellDoubleClicked.connect(self.pos_add_row)
         left.addWidget(self.pos_search)
         left.addWidget(self.pos_table)
-        left.addWidget(QLabel("دوس مرتين على المنتج عشان تضيفه للفاتورة"))
+        left.addWidget(QLabel("امسح الباركود بالاسكانر فيتضاف لوحده، "
+                              "أو دوس مرتين على المنتج"))
         right = QVBoxLayout()
         right.addWidget(QLabel("الفاتورة", objectName="title"))
         self.cart_list = QListWidget()
@@ -334,11 +353,12 @@ class MainWindow(QMainWindow):
         self.pos_discount_type.addItem("خصم مبلغ", "amount")
         self.pos_discount_value = QLineEdit(placeholderText="قيمة الخصم")
         self.pos_payment = QComboBox()
-        self.pos_payment.addItems(core.PAYMENT_METHODS)
+        self.pos_payment.addItems(core.ALL_PAYMENT_METHODS)
+        self.pos_payment.currentTextChanged.connect(self.refresh_cart)
         self.pos_paid = QLineEdit(placeholderText="مدفوع الطريقة الأولى (فاضي = الباقي كله)")
         self.pos_split = QCheckBox("دفع مقسوم (طريقة تانية)")
         self.pos_payment2 = QComboBox()
-        self.pos_payment2.addItems(core.PAYMENT_METHODS)
+        self.pos_payment2.addItems(core.ALL_PAYMENT_METHODS)
         self.pos_payment2.setCurrentIndex(1)
         self.pos_paid2 = QLineEdit(placeholderText="مدفوع الطريقة التانية")
         self.pos_payment2.setEnabled(False)
@@ -373,6 +393,27 @@ class MainWindow(QMainWindow):
             [p["name"], f"{p['size']} / {p['color']}", money(p["price"]), p["qty"]]
             for p in self.pos_products])
 
+    def pos_scan_barcode(self):
+        """Scanner types the code then Enter: add it and stay focused."""
+        code = self.pos_search.text().strip()
+        if not code:
+            return
+        product = core.find_by_barcode(self.conn, code)
+        if product is None:
+            QMessageBox.warning(self, "الباركود",
+                                f"مفيش منتج بالباركود {code}")
+            self.pos_search.selectAll()
+            self.pos_search.setFocus()
+            return
+        if self.cart.get(product["id"], 0) >= product["qty"]:
+            QMessageBox.warning(self, "المخزون",
+                                f"وصلت لآخر كمية من {product['name']}")
+        else:
+            self.cart[product["id"]] = self.cart.get(product["id"], 0) + 1
+            self.refresh_cart()
+        self.pos_search.clear()
+        self.pos_search.setFocus()
+
     def pos_add_row(self, row, _col):
         p = self.pos_products[row]
         if self.cart.get(p["id"], 0) >= p["qty"]:
@@ -380,6 +421,7 @@ class MainWindow(QMainWindow):
             return
         self.cart[p["id"]] = self.cart.get(p["id"], 0) + 1
         self.refresh_cart()
+        self.pos_search.setFocus()
 
     def _cart_numbers(self):
         """(subtotal, discount, total, payments, paid) from the POS fields."""
@@ -403,13 +445,19 @@ class MainWindow(QMainWindow):
             except ValueError:
                 return None
         paid2 = _num(self.pos_paid2) if self.pos_split.isChecked() else None
-        paid1 = _num(self.pos_paid)
+        if self.pos_payment.currentText() == core.CREDIT_METHOD:
+            paid1 = 0.0
+        else:
+            paid1 = _num(self.pos_paid)
         if paid1 is None:
             paid1 = max(0.0, total - (paid2 or 0))
-        payments = [(self.pos_payment.currentText(), paid1)]
+        payments = [(self.pos_payment.currentText(),
+                     total if self.pos_payment.currentText()
+                     == core.CREDIT_METHOD else paid1)]
         if self.pos_split.isChecked() and paid2:
             payments.append((self.pos_payment2.currentText(), paid2))
-        return subtotal, discount, total, payments, sum(a for _, a in payments)
+        return (subtotal, discount, total, payments,
+                sum(a for m, a in payments if m != core.CREDIT_METHOD))
 
     def refresh_cart(self):
         self.cart_list.clear()
@@ -527,21 +575,33 @@ class MainWindow(QMainWindow):
         self.p_cost = QLineEdit()
         self.p_price = QLineEdit()
         self.p_qty = QSpinBox(maximum=100000)
+        self.p_expiry = QLineEdit(
+            placeholderText="YYYY-MM-DD (اختياري، للأصناف اللي ليها صلاحية)")
         for label, field in [("الاسم", self.p_name), ("القسم", self.p_category),
                              ("المقاس", self.p_size), ("اللون", self.p_color),
                              ("الباركود", self.p_barcode), ("التكلفة", self.p_cost),
-                             ("سعر البيع", self.p_price), ("الكمية", self.p_qty)]:
+                             ("سعر البيع", self.p_price), ("الكمية", self.p_qty),
+                             ("تاريخ انتهاء الصلاحية", self.p_expiry)]:
             form.addRow(label, field)
         add = QPushButton("إضافة منتج", objectName="primary")
         add.clicked.connect(self.add_product)
         self.prod_search = QLineEdit(placeholderText="بحث…")
         self.prod_search.textChanged.connect(self.refresh_products)
         self.prod_table = make_table(
-            ["المنتج", "القسم", "مقاس", "لون", "باركود", "تكلفة", "سعر", "كمية"])
+            ["المنتج", "القسم", "مقاس", "لون", "باركود", "تكلفة", "سعر",
+             "كمية", "الصلاحية"])
+        import_btns = QHBoxLayout()
+        imp = QPushButton("استيراد أصناف من إكسل / CSV")
+        imp.clicked.connect(self.import_products_dialog)
+        tpl = QPushButton("حفظ قالب الاستيراد")
+        tpl.clicked.connect(self.save_import_template)
+        import_btns.addWidget(imp)
+        import_btns.addWidget(tpl)
         delete = QPushButton("أرشفة المنتج المحدد")
         delete.clicked.connect(self.delete_product)
         lay.addLayout(form)
         lay.addWidget(add)
+        lay.addLayout(import_btns)
         lay.addWidget(self.prod_search)
         lay.addWidget(self.prod_table)
         lay.addWidget(delete)
@@ -552,7 +612,8 @@ class MainWindow(QMainWindow):
         self.products = core.list_products(self.conn, self.prod_search.text())
         fill_table(self.prod_table, [
             [p["name"], p["category"], p["size"], p["color"], p["barcode"] or "-",
-             money(p["cost"]), money(p["price"]), p["qty"]] for p in self.products])
+             money(p["cost"]), money(p["price"]), p["qty"],
+             p.get("expiry_date") or "-"] for p in self.products])
 
     def add_product(self):
         try:
@@ -560,7 +621,8 @@ class MainWindow(QMainWindow):
                              self.p_category.text().strip(), self.p_size.text().strip(),
                              self.p_color.text().strip(), self.p_barcode.text().strip(),
                              float(self.p_cost.text() or 0), float(self.p_price.text() or 0),
-                             self.p_qty.value())
+                             self.p_qty.value(),
+                             expiry_date=self.p_expiry.text().strip() or None)
         except Exception as e:
             core.log_error(e, "add product")
             QMessageBox.warning(self, "خطأ", core.friendly_error(e))
@@ -580,10 +642,74 @@ class MainWindow(QMainWindow):
             core.archive_product(self.conn, self.products[row]["id"])
             self.refresh_products()
 
+    def save_import_template(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "حفظ قالب الاستيراد", "قالب-استيراد-المنتجات.csv",
+            "CSV (*.csv)")
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(core.IMPORT_TEMPLATE_CSV)
+        QMessageBox.information(
+            self, "القالب",
+            "اتحفظ القالب. املاه في إكسل واحفظه xlsx أو CSV، "
+            "وبعدين استورده من نفس الصفحة.")
+
+    def import_products_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "اختار ملف الأصناف", "",
+            "Excel / CSV (*.xlsx *.csv)")
+        if not path:
+            return
+        try:
+            rows, errors = core.parse_product_import(path)
+        except Exception as e:
+            core.log_error(e, "parse import")
+            QMessageBox.warning(self, "الاستيراد", core.friendly_error(e))
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("معاينة الاستيراد قبل الحفظ")
+        dlg.resize(820, 520)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            f"{len(rows)} صنف جاهز للاستيراد"
+            + (f"، و{len(errors)} صف هيتخطى" if errors else "")
+            + ". الباركود الموجود أصلًا هيتحدث مش هيتكرر."))
+        t = make_table(["المنتج", "القسم", "باركود", "تكلفة", "سعر",
+                        "كمية", "الصلاحية"])
+        fill_table(t, [[r["name"], r["category"], r["barcode"] or "-",
+                        money(r["cost"]), money(r["price"]), r["qty"],
+                        r["expiry_date"] or "-"] for r in rows])
+        lay.addWidget(t)
+        if errors:
+            lay.addWidget(QLabel("\n".join(errors[:10])))
+        btns = QHBoxLayout()
+        ok = QPushButton("استيراد وحفظ", objectName="primary")
+        ok.setEnabled(bool(rows))
+        cancel = QPushButton("رجوع")
+        cancel.clicked.connect(dlg.reject)
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
+
+        def do_import():
+            added, updated, errs = core.import_products(
+                self.conn, rows, self.user["username"])
+            dlg.accept()
+            self.refresh_products()
+            QMessageBox.information(
+                self, "تم الاستيراد",
+                f"اتضاف {added} صنف جديد واتحدث {updated} صنف موجود"
+                + (f"\nأخطاء:\n" + "\n".join(errs[:10]) if errs else ""))
+
+        ok.clicked.connect(do_import)
+        dlg.exec()
+
     # ---------- Inventory ----------
     def page_inventory(self):
         w, lay = self.page_wrap("المخزون")
-        self.inv_table = make_table(["المنتج", "القسم", "الكمية", "حد التنبيه", "الحالة"])
+        self.inv_table = make_table(
+            ["المنتج", "القسم", "الكمية", "حد التنبيه", "الصلاحية", "الحالة"])
         btns = QHBoxLayout()
         for label, delta in [("+1", 1), ("-1", -1), ("+10 بضاعة", 10)]:
             b = QPushButton(label)
@@ -596,9 +722,14 @@ class MainWindow(QMainWindow):
 
     def refresh_inventory(self):
         self.inv_products = core.list_products(self.conn)
+        expiring = {p["id"]: p for p in core.expiring_products(self.conn)}
         fill_table(self.inv_table, [
             [p["name"], p["category"], p["qty"], p["min_qty"],
-             "ناقص" if p["qty"] <= p["min_qty"] else "تمام"] for p in self.inv_products])
+             p.get("expiry_date") or "-",
+             ("منتهية الصلاحية" if expiring[p["id"]]["expired"]
+              else "قربت تنتهي") if p["id"] in expiring
+             else "ناقص" if p["qty"] <= p["min_qty"] else "تمام"]
+            for p in self.inv_products])
 
     def inv_adjust(self, delta):
         row = self.inv_table.currentRow()
@@ -1045,7 +1176,17 @@ class MainWindow(QMainWindow):
         idx = self.printer_combo.findData(saved)
         if idx >= 0:
             self.printer_combo.setCurrentIndex(idx)
-        form.addRow("طابعة الفواتير (80مم)", self.printer_combo)
+        form.addRow("طابعة الفواتير", self.printer_combo)
+        self.paper_combo = QComboBox()
+        self.paper_combo.addItem("رول حراري 80 مم", "80")
+        self.paper_combo.addItem("ورق A4", "A4")
+        idx = self.paper_combo.findData(
+            core.get_setting(self.conn, "receipt_paper", "80"))
+        if idx >= 0:
+            self.paper_combo.setCurrentIndex(idx)
+        form.addRow("مقاس ورق الفاتورة", self.paper_combo)
+        self.expiry_alert = QLineEdit(str(core.expiry_alert_days(self.conn)))
+        form.addRow("تنبيه الصلاحية قبل انتهائها بكام يوم", self.expiry_alert)
         max_pct, cashier_max = core.discount_limits(self.conn)
         self.discount_max = QLineEdit(f"{max_pct:g}")
         form.addRow("أقصى خصم مسموح %", self.discount_max)
@@ -1097,6 +1238,14 @@ class MainWindow(QMainWindow):
         core.set_setting(self.conn, "receipt_thanks", self.receipt_thanks.text().strip())
         core.set_setting(self.conn, "printer_name",
                          self.printer_combo.currentData() or "")
+        core.set_setting(self.conn, "receipt_paper",
+                         self.paper_combo.currentData() or "80")
+        try:
+            days = int(float(self.expiry_alert.text()))
+            if days >= 0:
+                core.set_setting(self.conn, "expiry_alert_days", str(days))
+        except ValueError:
+            pass
         for field, key in [(self.discount_max, "discount_max_percent"),
                            (self.discount_cashier_max,
                             "discount_cashier_max_percent")]:

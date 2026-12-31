@@ -14,9 +14,11 @@ BASE_DIR = paths.project_root()
 DB_PATH = paths.db_path()
 LOG_PATH = paths.log_path()
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
+CREDIT_METHOD = "آجل"  # remaining balance -> customer debt, not cash received
+ALL_PAYMENT_METHODS = PAYMENT_METHODS + [CREDIT_METHOD]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SALE_ACTIVE = "مكتملة"
 SALE_CANCELLED = "ملغاة"
 
@@ -83,7 +85,7 @@ CREATE TABLE IF NOT EXISTS users(
 CREATE TABLE IF NOT EXISTS products(
  id INTEGER PRIMARY KEY, name TEXT, category TEXT, size TEXT, color TEXT,
  barcode TEXT UNIQUE, cost REAL, price REAL, qty INTEGER, min_qty INTEGER DEFAULT 5,
- archived INTEGER DEFAULT 0);
+ archived INTEGER DEFAULT 0, expiry_date TEXT);
 CREATE TABLE IF NOT EXISTS customers(
  id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT,
  archived INTEGER DEFAULT 0, credit_limit REAL,
@@ -232,6 +234,11 @@ def _migrate(conn, db_path):
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_debt_payments_customer"
         " ON debt_payments(customer_id)")
+    # v6: product expiry dates (صلاحية) for expiry alerts.
+    if "expiry_date" not in _columns(conn, "products"):
+        conn.execute("ALTER TABLE products ADD COLUMN expiry_date TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_products_expiry"
+                 " ON products(expiry_date)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -413,13 +420,67 @@ def list_products(conn, search=""):
         " ORDER BY category,name", (q, q, q))]
 
 
-def add_product(conn, name, category, size, color, barcode, cost, price, qty, min_qty=5):
+def _clean_expiry(value):
+    """Validate an expiry date; returns ISO date string or None."""
+    value = (value or "").strip() if isinstance(value, str) else value
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10]).isoformat()
+    except ValueError:
+        raise ValueError("تاريخ انتهاء الصلاحية لازم يكون بصيغة YYYY-MM-DD")
+
+
+def add_product(conn, name, category, size, color, barcode, cost, price, qty,
+                min_qty=5, expiry_date=None):
+    if not (name or "").strip():
+        raise ValueError("اكتب اسم المنتج")
     cur = conn.execute(
-        "INSERT INTO products(name,category,size,color,barcode,cost,price,qty,min_qty)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
-        (name, category, size, color, barcode or None, cost, price, qty, min_qty))
+        "INSERT INTO products(name,category,size,color,barcode,cost,price,qty,"
+        "min_qty,expiry_date) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (name, category, size, color, barcode or None, cost, price, qty,
+         min_qty, _clean_expiry(expiry_date)))
     conn.commit()
     return cur.lastrowid
+
+
+def find_by_barcode(conn, barcode):
+    """Exact barcode match for the scanner; None if unknown/archived."""
+    code = (barcode or "").strip()
+    if not code:
+        return None
+    row = conn.execute(
+        "SELECT * FROM products WHERE barcode=? AND COALESCE(archived,0)=0",
+        (code,)).fetchone()
+    return dict(row) if row else None
+
+
+def expiry_alert_days(conn):
+    try:
+        return max(0, int(float(get_setting(conn, "expiry_alert_days", "30"))))
+    except ValueError:
+        return 30
+
+
+def expiring_products(conn, days=None):
+    """Products expired or expiring within the alert window, soonest first."""
+    if days is None:
+        days = expiry_alert_days(conn)
+    today = date.today()
+    limit = (today + timedelta(days=days)).isoformat()
+    out = []
+    for r in conn.execute(
+            "SELECT * FROM products WHERE COALESCE(archived,0)=0"
+            " AND expiry_date IS NOT NULL AND expiry_date!=''"
+            " AND expiry_date<=? ORDER BY expiry_date", (limit,)):
+        d = dict(r)
+        try:
+            d["days_left"] = (date.fromisoformat(d["expiry_date"]) - today).days
+        except ValueError:
+            continue
+        d["expired"] = d["days_left"] < 0
+        out.append(d)
+    return out
 
 
 def update_qty(conn, product_id, delta):
@@ -522,7 +583,7 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
     if payments:
         tenders = []
         for method, amount in payments:
-            if method not in PAYMENT_METHODS:
+            if method not in ALL_PAYMENT_METHODS:
                 raise ValueError(f"طريقة دفع غير معروفة: {method}")
             if amount is None or amount < 0:
                 raise ValueError("مبلغ الدفع لا يمكن أن يكون سالبًا")
@@ -530,9 +591,13 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
                 tenders.append((method, float(amount)))
         if not tenders:
             raise ValueError("اكتب مبلغ الدفع")
-        paid = round(sum(a for _, a in tenders), 2)
+        # آجل is not money received: it names the remaining debt only.
+        paid = round(sum(a for m, a in tenders if m != CREDIT_METHOD), 2)
     else:
-        if paid is None:
+        if payment == CREDIT_METHOD:
+            paid = 0.0
+            tenders = [(CREDIT_METHOD, 0.0)]
+        elif paid is None:
             paid = total
         if paid < 0:
             raise ValueError("المبلغ المدفوع لا يمكن أن يكون سالبًا")
@@ -577,6 +642,8 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
         conn.execute("UPDATE products SET qty=qty-? WHERE id=?", (qty, p["id"]))
     remaining = total
     for method, amount in tenders:
+        if method == CREDIT_METHOD:
+            continue
         applied = round(min(amount, remaining), 2)
         if applied > 0 or total == 0:
             conn.execute(
@@ -973,7 +1040,8 @@ def dashboard(conn):
             "total_debt": round(sum(d["balance"] for d in owing), 2),
             "debt_customers": len(owing),
             "old_debts": old_debts(conn),
-            "today_debt_collected": collected}
+            "today_debt_collected": collected,
+            "expiring": expiring_products(conn)}
 
 
 def reports(conn):
@@ -1068,8 +1136,12 @@ def receipt_data(conn, sale_id):
     payments = [dict(r) for r in conn.execute(
         "SELECT method, amount FROM sale_payments WHERE sale_id=? ORDER BY id",
         (sale_id,))]
-    if not payments:
+    payments = [p for p in payments if p["amount"]]
+    if not payments and paid:
         payments = [{"method": sale["payment"], "amount": min(paid, total)}]
+    if total - paid > 0:
+        payments.append({"method": CREDIT_METHOD,
+                         "amount": round(total - paid, 2)})
     return {
         "shop_name": get_setting(conn, "shop_name", "محلي") or "محلي",
         "shop_phone": get_setting(conn, "shop_phone", ""),
@@ -1135,8 +1207,8 @@ def receipt_text(data):
     return "\n".join(lines)
 
 
-def receipt_html(data):
-    """RTL HTML sized for an 80mm thermal roll, printed via QTextDocument."""
+def receipt_html(data, paper="80"):
+    """RTL HTML for an 80mm thermal roll or a full A4 invoice page."""
     import html as _html
     e = _html.escape
     cur = e(data["currency"])
@@ -1168,11 +1240,11 @@ def receipt_html(data):
     if data["shop_phone"]:
         contact += f"<div>تليفون: {e(data['shop_phone'])}</div>"
     return f"""<html dir="rtl"><head><meta charset="utf-8"><style>
-body {{ font-family:'Cairo','Segoe UI'; font-size:11pt; color:#000; }}
-.center {{ text-align:center; }} .shop {{ font-size:16pt; font-weight:bold; }}
+body {{ font-family:'Cairo','Segoe UI'; font-size:{'13pt' if paper == 'A4' else '11pt'}; color:#000; }}
+.center {{ text-align:center; }} .shop {{ font-size:{'24pt' if paper == 'A4' else '16pt'}; font-weight:bold; }}
 hr {{ border:none; border-top:1px dashed #000; }}
 table {{ width:100%; border-collapse:collapse; }}
-td {{ padding:2px 0; }} .total {{ font-size:13pt; font-weight:bold; }}
+td {{ padding:{'8px 4px' if paper == 'A4' else '2px 0'}; }} .total {{ font-size:{'18pt' if paper == 'A4' else '13pt'}; font-weight:bold; }}
 </style></head><body>
 <div class="center shop">{e(data['shop_name'])}</div>
 <div class="center">{contact}</div><hr>
@@ -1287,3 +1359,204 @@ def statement_html(stmt):
 <td align='left'><b>الرصيد</b></td></tr>{rows}</table><hr>
 <div class="total">الرصيد المستحق: {_fmt(stmt['balance'])} {cur}</div>
 <div class="center" style="font-size:8pt;">SISTMAWY</div>""")
+
+
+# ---------- Product import (Excel .xlsx / CSV, stdlib only) ----------
+# No openpyxl on the shop PC and no downloads allowed, so .xlsx is read
+# with zipfile + XML from the standard library. A .xlsx file is a zip of
+# XML parts; we read the first sheet and its shared strings.
+IMPORT_HEADERS = {
+    "name": ("الاسم", "اسم المنتج", "المنتج", "name", "product"),
+    "category": ("القسم", "التصنيف", "category"),
+    "size": ("المقاس", "size"),
+    "color": ("اللون", "color"),
+    "barcode": ("الباركود", "barcode", "الكود"),
+    "cost": ("التكلفة", "سعر الشراء", "cost"),
+    "price": ("سعر البيع", "السعر", "price"),
+    "qty": ("الكمية", "qty", "quantity", "المخزون"),
+    "min_qty": ("حد التنبيه", "min_qty"),
+    "expiry_date": ("تاريخ انتهاء الصلاحية", "تاريخ الصلاحية", "الصلاحية",
+                    "expiry_date", "expiry"),
+}
+IMPORT_TEMPLATE_CSV = (
+    "الاسم,القسم,المقاس,اللون,الباركود,التكلفة,سعر البيع,الكمية,حد التنبيه,"
+    "تاريخ انتهاء الصلاحية\n"
+    "تيشيرت قطن,ملابس,L,أسود,1001,180,350,24,5,\n"
+    "لبن كامل الدسم,ألبان,1 لتر,-,6221001,28,40,50,10,2027-01-15\n")
+
+
+def _xlsx_rows(path):
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+          "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall("m:si", ns):
+                shared.append("".join(t.text or ""
+                                      for t in si.iterfind(".//m:t", ns)))
+        sheets = sorted(n for n in names
+                        if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+        if not sheets:
+            raise ValueError("ملف الإكسل مفيهوش ورقة بيانات")
+        root = ET.fromstring(z.read(sheets[0]))
+    rows = []
+    for row in root.iterfind(".//m:row", ns):
+        cells = {}
+        for c in row.findall("m:c", ns):
+            ref = c.get("r", "")
+            col = 0
+            for ch in ref:
+                if ch.isalpha():
+                    col = col * 26 + (ord(ch.upper()) - 64)
+                else:
+                    break
+            kind = c.get("t")
+            if kind == "inlineStr":
+                value = "".join(t.text or ""
+                                for t in c.iterfind(".//m:t", ns))
+            else:
+                v = c.find("m:v", ns)
+                value = v.text if v is not None else ""
+                if kind == "s" and value not in (None, ""):
+                    try:
+                        value = shared[int(float(value))]
+                    except (ValueError, IndexError):
+                        value = ""
+            cells[col - 1] = value if value is not None else ""
+        if cells:
+            rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+    return rows
+
+
+def _csv_rows(path):
+    import csv
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        sample = f.read(4096)
+        f.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        return [row for row in csv.reader(f, dialect)]
+
+
+def _excel_date(value):
+    """Excel serial date -> ISO date; pass ISO strings through."""
+    value = str(value).strip()
+    try:
+        serial = float(value)
+    except ValueError:
+        return value
+    if 20000 < serial < 80000:  # plausible Excel date serial
+        return (date(1899, 12, 30) + timedelta(days=int(serial))).isoformat()
+    return value
+
+
+def parse_product_import(path):
+    """Read an .xlsx/.csv product file. Returns (rows, errors).
+
+    rows are dicts ready for import_products; errors are Arabic strings
+    naming the file row, so the preview can show them before saving.
+    Nothing is written to the database here.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        raw = _xlsx_rows(path)
+    elif ext in (".csv", ".txt"):
+        raw = _csv_rows(path)
+    else:
+        raise ValueError("الملف لازم يكون Excel بصيغة xlsx أو CSV")
+    raw = [r for r in raw if any(str(c).strip() for c in r)]
+    if not raw:
+        raise ValueError("الملف فاضي")
+    header = [str(c).strip().lower() for c in raw[0]]
+    col = {}
+    for field, aliases in IMPORT_HEADERS.items():
+        for i, h in enumerate(header):
+            if h in [a.lower() for a in aliases]:
+                col[field] = i
+                break
+    if "name" not in col:
+        raise ValueError(
+            "أول صف لازم يكون عناوين الأعمدة وفيه عمود «الاسم». "
+            "استخدم القالب الجاهز من صفحة المنتجات.")
+    rows, errors = [], []
+    for n, raw_row in enumerate(raw[1:], start=2):
+        def get(field):
+            i = col.get(field)
+            return str(raw_row[i]).strip() if i is not None and i < len(raw_row) else ""
+        if not any(get(f) for f in col):
+            continue
+        name = get("name")
+        if not name:
+            errors.append(f"صف {n}: الاسم فاضي، اتخطى")
+            continue
+        try:
+            cost = float(get("cost") or 0)
+            price = float(get("price") or 0)
+            qty = int(float(get("qty") or 0))
+            min_qty = int(float(get("min_qty") or 5))
+            if cost < 0 or price < 0 or qty < 0:
+                raise ValueError
+        except ValueError:
+            errors.append(f"صف {n} ({name}): التكلفة أو السعر أو الكمية مش رقم صحيح، اتخطى")
+            continue
+        expiry = get("expiry_date")
+        try:
+            expiry = _clean_expiry(_excel_date(expiry)) if expiry else None
+        except ValueError:
+            errors.append(f"صف {n} ({name}): تاريخ الصلاحية مش مفهوم، اتخطى")
+            continue
+        barcode = get("barcode")
+        if barcode.endswith(".0"):
+            barcode = barcode[:-2]
+        rows.append({"name": name, "category": get("category"),
+                     "size": get("size"), "color": get("color"),
+                     "barcode": barcode or None, "cost": cost,
+                     "price": price, "qty": qty, "min_qty": min_qty,
+                     "expiry_date": expiry, "_row": n})
+    return rows, errors
+
+
+def import_products(conn, rows, username="admin"):
+    """Insert parsed rows; a known barcode updates that product instead
+    of duplicating it. Returns (added, updated, errors)."""
+    added = updated = 0
+    errors = []
+    for r in rows:
+        try:
+            existing = None
+            if r.get("barcode"):
+                existing = conn.execute(
+                    "SELECT id FROM products WHERE barcode=?",
+                    (r["barcode"],)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE products SET name=?,category=?,size=?,color=?,"
+                    "cost=?,price=?,qty=?,min_qty=?,expiry_date=?,archived=0"
+                    " WHERE id=?",
+                    (r["name"], r["category"], r["size"], r["color"],
+                     r["cost"], r["price"], r["qty"], r["min_qty"],
+                     r["expiry_date"], existing["id"]))
+                updated += 1
+            else:
+                conn.execute(
+                    "INSERT INTO products(name,category,size,color,barcode,"
+                    "cost,price,qty,min_qty,expiry_date)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (r["name"], r["category"], r["size"], r["color"],
+                     r["barcode"], r["cost"], r["price"], r["qty"],
+                     r["min_qty"], r["expiry_date"]))
+                added += 1
+        except Exception as e:
+            errors.append(f"صف {r.get('_row', '?')} ({r['name']}): "
+                          f"{friendly_error(e)}")
+    conn.commit()
+    audit(conn, username, "import_products",
+          f"أضاف {added} وحدّث {updated} وأخطاء {len(errors)}")
+    return added, updated, errors

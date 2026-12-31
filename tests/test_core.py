@@ -533,8 +533,149 @@ def test_migration_v4_to_v5_credit_columns():
     old.execute("PRAGMA user_version=4")
     old.commit(); old.close()
     conn = core.init_db(path, seed=False)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     assert core.customer_balance(conn, 2) == 60  # old debt carried over
     assert core.customer_balance(conn, 1) == 0   # walk-in never owes
     assert any(b.startswith("before-migration")
                for b in os.listdir(os.path.join(folder, "backups")))
+
+
+def test_expiry_alerts_and_dashboard():
+    from datetime import date, timedelta
+    conn = fresh()
+    soon = (date.today() + timedelta(days=5)).isoformat()
+    past = (date.today() - timedelta(days=2)).isoformat()
+    far = (date.today() + timedelta(days=200)).isoformat()
+    core.add_product(conn, "لبن", "ألبان", "1L", "-", "7001", 28, 40, 10,
+                     expiry_date=soon)
+    core.add_product(conn, "زبادي", "ألبان", "-", "-", "7002", 10, 15, 10,
+                     expiry_date=past)
+    core.add_product(conn, "سكر", "مواد", "1kg", "-", "7003", 30, 45, 10,
+                     expiry_date=far)
+    names = [p["name"] for p in core.expiring_products(conn)]
+    assert names == ["زبادي", "لبن"]  # expired first, far one excluded
+    assert core.expiring_products(conn)[0]["expired"]
+    assert [p["name"] for p in core.dashboard(conn)["expiring"]] == names
+    core.set_setting(conn, "expiry_alert_days", "3")
+    assert [p["name"] for p in core.expiring_products(conn)] == ["زبادي"]
+    try:
+        core.add_product(conn, "غلط", "", "", "", "7004", 1, 2, 1,
+                         expiry_date="15/01/2027")
+        raise AssertionError("bad date should reject")
+    except ValueError:
+        pass
+
+
+def test_barcode_exact_lookup():
+    conn = fresh()
+    p = core.find_by_barcode(conn, "1001")
+    assert p and p["name"] == "تيشيرت قطن"
+    assert core.find_by_barcode(conn, "100") is None  # exact, not prefix
+    assert core.find_by_barcode(conn, "") is None
+    core.archive_product(conn, p["id"])
+    assert core.find_by_barcode(conn, "1001") is None
+
+
+def test_credit_payment_method_is_debt_not_cash():
+    conn = fresh()
+    pid = core.list_products(conn)[0]["id"]
+    ahmed = [c for c in core.list_parties(conn, "customers")
+             if c["name"] == "أحمد محمود"][0]
+    sale_id, total = core.make_sale(conn, [(pid, 1)], core.CREDIT_METHOD,
+                                    customer_id=ahmed["id"])
+    assert core.customer_balance(conn, ahmed["id"]) == total
+    data = core.receipt_data(conn, sale_id)
+    assert data["paid"] == 0 and data["remaining"] == total
+    assert data["payments"] == [{"method": "آجل", "amount": total}]
+    assert "آجل" in core.receipt_text(data)
+    # آجل never appears as money received in payment reports
+    assert all(p["payment"] != "آجل"
+               for p in core.reports(conn)["by_payment"])
+    # split: part cash, rest آجل
+    sale2, total2 = core.make_sale(
+        conn, [(pid, 1)], "كاش", customer_id=ahmed["id"],
+        payments=[("كاش", 100), (core.CREDIT_METHOD, total2 - 100)]
+        if False else [("كاش", 100), (core.CREDIT_METHOD, 250)])
+    assert core.customer_balance(conn, ahmed["id"]) == total + total2 - 100
+    # walk-in cannot take آجل
+    try:
+        core.make_sale(conn, [(pid, 1)], core.CREDIT_METHOD, customer_id=1)
+        raise AssertionError("walk-in credit should reject")
+    except ValueError:
+        pass
+
+
+def test_import_csv_preview_and_update_by_barcode():
+    conn = fresh()
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "products.csv")
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write("الاسم,القسم,المقاس,اللون,الباركود,التكلفة,سعر البيع,الكمية,"
+                "تاريخ انتهاء الصلاحية\n")
+        f.write("عصير,مشروبات,1L,-,8001,20,35,40,2027-06-01\n")
+        f.write("تيشيرت قطن,ملابس,L,أسود,1001,190,375,30,\n")  # existing
+        f.write(",مشروبات,-,-,8002,5,10,5,\n")  # no name -> error
+        f.write("غلط,مشروبات,-,-,8003,abc,10,5,\n")  # bad number -> error
+    rows, errors = core.parse_product_import(path)
+    assert len(rows) == 2 and len(errors) == 2
+    added, updated, errs = core.import_products(conn, rows)
+    assert (added, updated, errs) == (1, 1, [])
+    juice = core.find_by_barcode(conn, "8001")
+    assert juice["qty"] == 40 and juice["expiry_date"] == "2027-06-01"
+    shirt = core.find_by_barcode(conn, "1001")
+    assert shirt["price"] == 375 and shirt["qty"] == 30  # updated, not dup
+    assert len([p for p in core.list_products(conn)
+                if p["barcode"] == "1001"]) == 1
+
+
+def test_import_xlsx_stdlib():
+    import zipfile
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "products.xlsx")
+    shared = ["الاسم", "الباركود", "التكلفة", "سعر البيع", "الكمية",
+              "تاريخ انتهاء الصلاحية", "حليب"]
+    ss = ('<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/'
+          'spreadsheetml/2006/main">'
+          + "".join(f"<si><t>{x}</t></si>" for x in shared) + "</sst>")
+    sheet = ('<?xml version="1.0"?><worksheet xmlns="http://schemas.'
+             'openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+             '<row r="1">' + "".join(
+                 f'<c r="{chr(65+i)}1" t="s"><v>{i}</v></c>' for i in range(6))
+             + '</row><row r="2"><c r="A2" t="s"><v>6</v></c>'
+             '<c r="B2"><v>9001</v></c><c r="C2"><v>25</v></c>'
+             '<c r="D2"><v>38</v></c><c r="E2"><v>60</v></c>'
+             '<c r="F2"><v>46000</v></c></row></sheetData></worksheet>')
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("xl/sharedStrings.xml", ss)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+    rows, errors = core.parse_product_import(path)
+    assert errors == [] and len(rows) == 1
+    assert rows[0]["name"] == "حليب" and rows[0]["barcode"] == "9001"
+    assert rows[0]["price"] == 38 and rows[0]["qty"] == 60
+    assert rows[0]["expiry_date"] == "2025-12-09"  # Excel serial 46000
+
+
+def test_a4_receipt_html_differs_from_80mm():
+    conn = fresh()
+    pid = core.list_products(conn)[0]["id"]
+    sale_id, _ = core.make_sale(conn, [(pid, 1)], "كاش")
+    data = core.receipt_data(conn, sale_id)
+    assert "24pt" in core.receipt_html(data, "A4")
+    assert "16pt" in core.receipt_html(data, "80")
+    assert "فاتورة رقم" in core.receipt_html(data, "A4")
+
+
+def test_migration_v5_to_v6_adds_expiry_keeps_data():
+    import sqlite3
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "data", "sistmawy.db")
+    os.makedirs(os.path.dirname(path))
+    conn = core.init_db(path, seed=True)
+    conn.execute("DROP INDEX IF EXISTS idx_products_expiry")
+    conn.execute("ALTER TABLE products DROP COLUMN expiry_date")
+    conn.execute("PRAGMA user_version=5")
+    conn.commit(); conn.close()
+    conn = core.init_db(path, seed=False)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert len(core.list_products(conn)) > 0
+    assert core.list_products(conn)[0]["expiry_date"] is None
