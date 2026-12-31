@@ -18,7 +18,7 @@ CREDIT_METHOD = "آجل"  # remaining balance -> customer debt, not cash receive
 ALL_PAYMENT_METHODS = PAYMENT_METHODS + [CREDIT_METHOD]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SALE_ACTIVE = "مكتملة"
 SALE_CANCELLED = "ملغاة"
 
@@ -81,7 +81,8 @@ def connect(db_path=DB_PATH):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
  id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT, role TEXT,
- failed_attempts INTEGER DEFAULT 0, locked_until TEXT);
+ failed_attempts INTEGER DEFAULT 0, locked_until TEXT,
+ active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS products(
  id INTEGER PRIMARY KEY, name TEXT, category TEXT, size TEXT, color TEXT,
  barcode TEXT UNIQUE, cost REAL, price REAL, qty INTEGER, min_qty INTEGER DEFAULT 5,
@@ -125,6 +126,12 @@ CREATE TABLE IF NOT EXISTS treasury_movements(
  id INTEGER PRIMARY KEY, day TEXT, kind TEXT, amount REAL, method TEXT,
  ref_type TEXT, ref_id INTEGER, username TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS day_closings(
+ id INTEGER PRIMARY KEY, day TEXT UNIQUE, opening_cash REAL DEFAULT 0,
+ cash_sales REAL DEFAULT 0, cash_debt_collected REAL DEFAULT 0,
+ cash_returns REAL DEFAULT 0, expected_cash REAL DEFAULT 0,
+ counted_cash REAL, difference REAL, username TEXT, note TEXT,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS audit_log(
  id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP, username TEXT, action TEXT, details TEXT);
 """
@@ -246,6 +253,12 @@ def _migrate(conn, db_path):
         conn.execute("ALTER TABLE sale_payments ADD COLUMN tendered REAL")
     conn.execute("UPDATE sale_payments SET tendered=amount"
                  " WHERE tendered IS NULL")
+    # v8: user activation + day closing (تقفيل اليوم والخزنة).
+    if "active" not in _columns(conn, "users"):
+        conn.execute("ALTER TABLE users ADD COLUMN active INTEGER DEFAULT 1")
+    conn.execute("UPDATE users SET active=COALESCE(active,1)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_day_closings_day"
+                 " ON day_closings(day)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -372,6 +385,9 @@ def login(conn, username, password):
     if row is None:
         audit(conn, username, "login_failed", "unknown user")
         return None
+    if not row["active"]:
+        audit(conn, username, "login_failed", "inactive user")
+        return "inactive"
     if row["locked_until"] and row["locked_until"] > datetime.now().isoformat():
         audit(conn, username, "login_locked")
         return "locked"
@@ -406,12 +422,14 @@ def change_password(conn, username, old_password, new_password):
 
 
 # Role permissions: what each role may open/do.
+ROLES = ["مدير", "كاشير", "مخزن"]
 PERMISSIONS = {
     "مدير": {"dashboard", "pos", "products", "inventory", "parties",
              "debts", "purchases", "reports", "settings", "discount",
-             "returns", "cancel_sale"},
+             "returns", "cancel_sale", "closing", "users"},
     "كاشير": {"dashboard", "pos", "products", "inventory", "discount",
-              "debts"},
+              "debts", "closing"},
+    "مخزن": {"dashboard", "products", "inventory", "purchases"},
 }
 
 
@@ -438,10 +456,28 @@ def _clean_expiry(value):
         raise ValueError("تاريخ انتهاء الصلاحية لازم يكون بصيغة YYYY-MM-DD")
 
 
+def _validate_price_cost(cost, price):
+    # A product with no price used to save as 0 and sell for 0: goods
+    # left the shop free. Price must be positive, cost never negative.
+    try:
+        cost, price = float(cost), float(price)
+    except (TypeError, ValueError):
+        raise ValueError("التكلفة وسعر البيع لازم يكونوا أرقام")
+    if price <= 0:
+        raise ValueError("سعر البيع لازم يكون أكبر من صفر. "
+                         "اكتب سعر المنتج قبل الحفظ عشان ما يتباعش ببلاش.")
+    if cost < 0:
+        raise ValueError("التكلفة لا يمكن أن تكون سالبة")
+    return cost, price
+
+
 def add_product(conn, name, category, size, color, barcode, cost, price, qty,
                 min_qty=5, expiry_date=None):
     if not (name or "").strip():
         raise ValueError("اكتب اسم المنتج")
+    cost, price = _validate_price_cost(cost, price)
+    if qty is None or int(qty) < 0:
+        raise ValueError("الكمية لا يمكن أن تكون سالبة")
     cur = conn.execute(
         "INSERT INTO products(name,category,size,color,barcode,cost,price,qty,"
         "min_qty,expiry_date) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -449,6 +485,27 @@ def add_product(conn, name, category, size, color, barcode, cost, price, qty,
          min_qty, _clean_expiry(expiry_date)))
     conn.commit()
     return cur.lastrowid
+
+
+def update_product(conn, product_id, name, category, size, color, barcode,
+                   cost, price, qty, min_qty=5, expiry_date=None):
+    """Edit every field of a saved product (price/size mistakes included)."""
+    if not (name or "").strip():
+        raise ValueError("اكتب اسم المنتج")
+    cost, price = _validate_price_cost(cost, price)
+    if qty is None or int(qty) < 0:
+        raise ValueError("الكمية لا يمكن أن تكون سالبة")
+    row = conn.execute("SELECT id FROM products WHERE id=?",
+                       (product_id,)).fetchone()
+    if row is None:
+        raise ValueError("المنتج غير موجود")
+    conn.execute(
+        "UPDATE products SET name=?,category=?,size=?,color=?,barcode=?,"
+        "cost=?,price=?,qty=?,min_qty=?,expiry_date=? WHERE id=?",
+        (name.strip(), category, size, color, barcode or None, cost, price,
+         int(qty), min_qty, _clean_expiry(expiry_date), product_id))
+    conn.commit()
+    return product_id
 
 
 def find_by_barcode(conn, barcode):
@@ -579,6 +636,12 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
             raise ValueError("الكمية لازم تكون أكبر من صفر")
         if p["qty"] < qty:
             raise ValueError(f"المخزون لا يكفي: {p['name']} المتاح {p['qty']}")
+        if not p["price"] or p["price"] <= 0:
+            raise ValueError(
+                f"«{p['name']}» ملوش سعر بيع. عدّل سعره من صفحة المنتجات "
+                "قبل ما تبيعه عشان ما يخرجش ببلاش.")
+        if (p["cost"] or 0) < 0:
+            raise ValueError(f"تكلفة «{p['name']}» سالبة، عدّلها الأول")
         subtotal += p["price"] * qty
         profit += (p["price"] - p["cost"]) * qty
         lines.append((p, qty))
@@ -1053,57 +1116,107 @@ def dashboard(conn):
             "expiring": expiring_products(conn)}
 
 
-def reports(conn):
-    """Net figures: cancelled invoices excluded, returns subtracted."""
+def period_range(period, today=None):
+    """(from, to) ISO dates for today/week/month; None = all time."""
+    today = today or date.today()
+    if period == "today":
+        return today.isoformat(), today.isoformat()
+    if period == "week":
+        return (today - timedelta(days=6)).isoformat(), today.isoformat()
+    if period == "month":
+        return today.replace(day=1).isoformat(), today.isoformat()
+    return None, None
+
+
+def search_sales(conn, search="", page=1, page_size=25):
+    """Invoice log with search (number/customer/date) and pagination.
+
+    Returns (rows, total_count). Every invoice stays reachable, not
+    just the last 100.
+    """
+    page = max(1, int(page)); page_size = max(1, min(200, int(page_size)))
+    q = f"%{(search or '').strip()}%"
+    where = ("WHERE (CAST(s.id AS TEXT) LIKE ? OR COALESCE(c.name,'') LIKE ?"
+             " OR s.day LIKE ? OR COALESCE(s.cashier,'') LIKE ?)")
+    total = conn.execute(
+        "SELECT COUNT(*) c FROM sales s LEFT JOIN customers c"
+        f" ON c.id=s.customer_id {where}", (q, q, q, q)).fetchone()["c"]
+    rows = [dict(r) for r in conn.execute(
+        "SELECT s.*, c.name customer,"
+        " COALESCE((SELECT SUM(total) FROM returns r WHERE r.sale_id=s.id),0)"
+        " AS returned_total FROM sales s LEFT JOIN customers c"
+        f" ON c.id=s.customer_id {where} ORDER BY s.id DESC LIMIT ? OFFSET ?",
+        (q, q, q, q, page_size, (page - 1) * page_size))]
+    return rows, total
+
+
+def reports(conn, date_from=None, date_to=None):
+    """Net figures for a period: cancelled excluded, returns subtracted.
+
+    date_from/date_to are ISO dates (inclusive); None = all time, so
+    "profit this month" is answerable instead of only since install.
+    """
+    def rng(col):
+        cond, args = [], []
+        if date_from:
+            cond.append(f"{col}>=?"); args.append(date_from)
+        if date_to:
+            cond.append(f"{col}<=?"); args.append(date_to)
+        return (" AND " + " AND ".join(cond)) if cond else "", args
+    s_rng, s_args = rng("day")
     totals = conn.execute(
         "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p,"
         " COALESCE(SUM(discount_amount),0) d, COUNT(*) c FROM sales"
-        " WHERE COALESCE(status,?)!=?",
-        (SALE_ACTIVE, SALE_CANCELLED)).fetchone()
+        " WHERE COALESCE(status,?)!=?" + s_rng,
+        (SALE_ACTIVE, SALE_CANCELLED, *s_args)).fetchone()
     ret = conn.execute(
         "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p,"
-        " COUNT(*) c FROM returns").fetchone()
+        " COUNT(*) c FROM returns WHERE 1=1" + s_rng, s_args).fetchone()
     cancelled = conn.execute(
-        "SELECT COUNT(*) c FROM sales WHERE status=?",
-        (SALE_CANCELLED,)).fetchone()["c"]
+        "SELECT COUNT(*) c FROM sales WHERE status=?" + s_rng,
+        (SALE_CANCELLED, *s_args)).fetchone()["c"]
+    sp_rng, sp_args = rng("s.day")
+    dp_rng, dp_args = rng("day")
     by_payment = [dict(r) for r in conn.execute(
         "SELECT method AS payment, SUM(amount) t, COUNT(*) c FROM ("
         " SELECT p.method AS method, p.amount AS amount FROM sale_payments p"
         " JOIN sales s ON s.id=p.sale_id"
-        " WHERE COALESCE(s.status,?)!=?"
-        " UNION ALL SELECT method, amount FROM debt_payments)"
-        " GROUP BY method ORDER BY t DESC",
-        (SALE_ACTIVE, SALE_CANCELLED))]
+        " WHERE COALESCE(s.status,?)!=?" + sp_rng +
+        " UNION ALL SELECT method, amount FROM debt_payments WHERE 1=1"
+        + dp_rng + ") GROUP BY method ORDER BY t DESC",
+        (SALE_ACTIVE, SALE_CANCELLED, *sp_args, *dp_args))]
+    ri_rng, ri_args = rng("r.day")
     top = [dict(r) for r in conn.execute(
         "SELECT name, SUM(q) q, SUM(t) t FROM ("
         " SELECT i.name AS name, i.qty AS q, i.qty*i.price AS t"
         " FROM sale_items i JOIN sales s ON s.id=i.sale_id"
-        " WHERE COALESCE(s.status,?)!=?"
+        " WHERE COALESCE(s.status,?)!=?" + sp_rng +
         " UNION ALL"
-        " SELECT name, -qty, -qty*price FROM return_items)"
-        " GROUP BY name HAVING q>0 ORDER BY q DESC LIMIT 10",
-        (SALE_ACTIVE, SALE_CANCELLED))]
-    sales = [dict(r) for r in conn.execute(
-        "SELECT s.*, c.name customer,"
-        " COALESCE((SELECT SUM(total) FROM returns r WHERE r.sale_id=s.id),0)"
-        " AS returned_total FROM sales s LEFT JOIN customers c"
-        " ON c.id=s.customer_id ORDER BY s.id DESC LIMIT 100")]
+        " SELECT ri.name, -ri.qty, -ri.qty*ri.price FROM return_items ri"
+        " JOIN returns r ON r.id=ri.return_id WHERE 1=1" + ri_rng +
+        ") GROUP BY name HAVING q>0 ORDER BY q DESC LIMIT 10",
+        (SALE_ACTIVE, SALE_CANCELLED, *sp_args, *ri_args))]
+    sales, sales_total = search_sales(conn, "", 1, 25)
     returns = [dict(r) for r in conn.execute(
-        "SELECT * FROM returns ORDER BY id DESC LIMIT 50")]
+        "SELECT * FROM returns WHERE 1=1" + s_rng +
+        " ORDER BY id DESC LIMIT 50", s_args)]
     purchases = [dict(r) for r in conn.execute(
         "SELECT p.*, s.name supplier FROM purchases p LEFT JOIN suppliers s"
-        " ON s.id=p.supplier_id ORDER BY p.id DESC LIMIT 50")]
+        " ON s.id=p.supplier_id WHERE 1=1" + rng("p.day")[0] +
+        " ORDER BY p.id DESC LIMIT 50", rng("p.day")[1])]
     return {"total": totals["t"] - ret["t"], "gross_total": totals["t"],
             "profit": totals["p"] - ret["p"], "count": totals["c"],
             "discount_total": totals["d"], "returns_total": ret["t"],
             "returns_count": ret["c"], "cancelled_count": cancelled,
             "by_payment": by_payment, "top": top, "sales": sales,
+            "sales_total": sales_total,
             "returns": returns, "purchases": purchases,
+            "date_from": date_from, "date_to": date_to,
             "total_debt": round(sum(d["balance"] for d in list_debts(conn)
                                     if d["balance"] > 0), 2),
             "debt_collected": conn.execute(
                 "SELECT COALESCE(SUM(amount),0) t FROM debt_payments"
-            ).fetchone()["t"]}
+                " WHERE 1=1" + dp_rng, dp_args).fetchone()["t"]}
 
 
 def get_setting(conn, key, default=""):
@@ -1117,12 +1230,270 @@ def set_setting(conn, key, value):
     conn.commit()
 
 
-def backup(db_path=DB_PATH):
-    folder = paths.backups_dir()
+BACKUP_KEEP = 30
+
+
+def backup_folder(conn=None):
+    """Chosen backup folder (flash/Drive) or the default backups dir."""
+    if conn is not None:
+        chosen = (get_setting(conn, "backup_folder", "") or "").strip()
+        if chosen:
+            return chosen
+    return paths.backups_dir()
+
+
+def backup(db_path=DB_PATH, conn=None, folder=None):
+    """Timestamped backup: never overwrites the same day's earlier copy,
+    keeps the newest BACKUP_KEEP copies in the folder."""
+    folder = folder or backup_folder(conn)
     os.makedirs(folder, exist_ok=True)
-    dest = os.path.join(folder, f"sistmawy-{date.today().isoformat()}.db")
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    dest = os.path.join(folder, f"sistmawy-{stamp}.db")
+    n = 1
+    while os.path.exists(dest):
+        n += 1
+        dest = os.path.join(folder, f"sistmawy-{stamp}-{n}.db")
     shutil.copyfile(db_path, dest)
+    copies = sorted(
+        (os.path.join(folder, f) for f in os.listdir(folder)
+         if f.startswith("sistmawy-") and f.endswith(".db")),
+        key=os.path.getmtime, reverse=True)
+    for old_copy in copies[BACKUP_KEEP:]:
+        try:
+            os.remove(old_copy)
+        except OSError:
+            pass
+    if conn is not None:
+        audit(conn, "backup", "backup_created", dest)
     return dest
+
+
+def list_backups(conn=None, folder=None):
+    folder = folder or backup_folder(conn)
+    if not os.path.isdir(folder):
+        return []
+    out = []
+    for f in os.listdir(folder):
+        if f.startswith("sistmawy-") and f.endswith(".db"):
+            path = os.path.join(folder, f)
+            out.append({"path": path, "name": f,
+                        "size": os.path.getsize(path),
+                        "mtime": datetime.fromtimestamp(
+                            os.path.getmtime(path)).isoformat(
+                                timespec="seconds")})
+    return sorted(out, key=lambda b: b["mtime"], reverse=True)
+
+
+def _is_sistmawy_db(path):
+    try:
+        probe = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in probe.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            ok = probe.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            probe.close()
+    except sqlite3.Error:
+        return False
+    return ok == "ok" and {"users", "products", "sales"} <= tables
+
+
+def restore_backup(backup_path, db_path=DB_PATH):
+    """Restore a backup over the live database.
+
+    Validates the file first and keeps a safety copy of the current
+    database next to it, so a bad restore is itself recoverable.
+    Caller must close any open connection to db_path first.
+    Returns the safety-copy path.
+    """
+    if not os.path.exists(backup_path):
+        raise ValueError("ملف النسخة الاحتياطية مش موجود")
+    if not _is_sistmawy_db(backup_path):
+        raise ValueError("الملف ده مش نسخة احتياطية سليمة من سيستماوي، "
+                         "ما اتعملش أي تغيير على بياناتك")
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    safety = None
+    if os.path.exists(db_path):
+        folder = paths.backups_dir()
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        safety = os.path.join(folder, f"sistmawy-before-restore-{stamp}.db")
+        shutil.copyfile(db_path, safety)
+    shutil.copyfile(backup_path, db_path)
+    return safety
+
+
+# ---------- Users (إدارة المستخدمين) ----------
+def list_users(conn):
+    return [dict(r) for r in conn.execute(
+        "SELECT id,username,role,active,failed_attempts,locked_until"
+        " FROM users ORDER BY role,username")]
+
+
+def create_user(conn, username, password, role, actor="admin"):
+    username = (username or "").strip()
+    if len(username) < 3:
+        raise ValueError("اسم المستخدم لازم 3 حروف على الأقل")
+    if len(password or "") < 8:
+        raise ValueError("كلمة المرور لازم 8 حروف على الأقل")
+    if role not in ROLES:
+        raise ValueError("اختار دور صحيح: مدير أو كاشير أو مخزن")
+    if conn.execute("SELECT 1 FROM users WHERE username=?",
+                    (username,)).fetchone():
+        raise ValueError("اسم المستخدم ده موجود أصلًا. اختار اسم تاني.")
+    cur = conn.execute(
+        "INSERT INTO users(username,password_hash,role,active)"
+        " VALUES(?,?,?,1)", (username, hash_pw(password), role))
+    conn.commit()
+    audit(conn, actor, "user_created", f"{username} ({role})")
+    return cur.lastrowid
+
+
+def _active_managers(conn, exclude_id=None):
+    q = "SELECT COUNT(*) c FROM users WHERE role='مدير' AND COALESCE(active,1)=1"
+    args = []
+    if exclude_id:
+        q += " AND id!=?"; args.append(exclude_id)
+    return conn.execute(q, args).fetchone()["c"]
+
+
+def set_user_active(conn, user_id, active, actor="admin"):
+    row = conn.execute("SELECT * FROM users WHERE id=?",
+                       (user_id,)).fetchone()
+    if row is None:
+        raise ValueError("المستخدم غير موجود")
+    if not active and row["role"] == "مدير"             and _active_managers(conn, user_id) == 0:
+        raise ValueError("ما ينفعش تعطل آخر مدير شغال، "
+                         "المحل هيتقفل بره النظام")
+    conn.execute("UPDATE users SET active=? WHERE id=?",
+                 (1 if active else 0, user_id))
+    conn.commit()
+    audit(conn, actor, "user_activated" if active else "user_deactivated",
+          row["username"])
+
+
+def set_user_role(conn, user_id, role, actor="admin"):
+    if role not in ROLES:
+        raise ValueError("اختار دور صحيح: مدير أو كاشير أو مخزن")
+    row = conn.execute("SELECT * FROM users WHERE id=?",
+                       (user_id,)).fetchone()
+    if row is None:
+        raise ValueError("المستخدم غير موجود")
+    if row["role"] == "مدير" and role != "مدير" and row["active"]             and _active_managers(conn, user_id) == 0:
+        raise ValueError("ما ينفعش تنزل آخر مدير شغال من دوره")
+    conn.execute("UPDATE users SET role=? WHERE id=?", (role, user_id))
+    conn.commit()
+    audit(conn, actor, "user_role_changed", f"{row['username']} -> {role}")
+
+
+def admin_reset_password(conn, user_id, new_password, actor="admin"):
+    """Manager resets a cashier's password (no old password needed)."""
+    if len(new_password or "") < 8:
+        raise ValueError("كلمة المرور لازم 8 حروف على الأقل")
+    row = conn.execute("SELECT * FROM users WHERE id=?",
+                       (user_id,)).fetchone()
+    if row is None:
+        raise ValueError("المستخدم غير موجود")
+    conn.execute(
+        "UPDATE users SET password_hash=?, failed_attempts=0,"
+        " locked_until=NULL WHERE id=?", (hash_pw(new_password), user_id))
+    conn.commit()
+    audit(conn, actor, "password_reset_by_manager", row["username"])
+
+
+# ---------- Day closing / drawer (تقفيل اليوم والخزنة) ----------
+def day_summary(conn, day=None, opening_cash=0.0):
+    """Expected drawer cash for a day: opening float + cash taken at the
+    till (applied amounts, change already excluded) + cash debt
+    collected - cash refunds on returns."""
+    day = day or date.today().isoformat()
+    cash_sales = conn.execute(
+        "SELECT COALESCE(SUM(p.amount),0) t FROM sale_payments p"
+        " JOIN sales s ON s.id=p.sale_id WHERE s.day=? AND p.method='كاش'"
+        " AND COALESCE(s.status,?)!=?",
+        (day, SALE_ACTIVE, SALE_CANCELLED)).fetchone()["t"]
+    cash_debt = conn.execute(
+        "SELECT COALESCE(SUM(amount),0) t FROM debt_payments"
+        " WHERE day=? AND method='كاش'", (day,)).fetchone()["t"]
+    cash_returns = conn.execute(
+        "SELECT COALESCE(SUM(total),0) t FROM returns WHERE day=?",
+        (day,)).fetchone()["t"]
+    sales = conn.execute(
+        "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p,"
+        " COUNT(*) c FROM sales WHERE day=? AND COALESCE(status,?)!=?",
+        (day, SALE_ACTIVE, SALE_CANCELLED)).fetchone()
+    by_method = [dict(r) for r in conn.execute(
+        "SELECT method, SUM(amount) t FROM ("
+        " SELECT p.method AS method, p.amount AS amount"
+        " FROM sale_payments p JOIN sales s ON s.id=p.sale_id"
+        " WHERE s.day=? AND COALESCE(s.status,?)!=?"
+        " UNION ALL SELECT method, amount FROM debt_payments WHERE day=?)"
+        " GROUP BY method ORDER BY t DESC",
+        (day, SALE_ACTIVE, SALE_CANCELLED, day))]
+    expected = round(float(opening_cash or 0) + cash_sales + cash_debt
+                     - cash_returns, 2)
+    return {"day": day, "opening_cash": round(float(opening_cash or 0), 2),
+            "cash_sales": round(cash_sales, 2),
+            "cash_debt_collected": round(cash_debt, 2),
+            "cash_returns": round(cash_returns, 2),
+            "expected_cash": expected,
+            "sales_total": round(sales["t"] - cash_returns, 2),
+            "profit": round(sales["p"], 2), "invoice_count": sales["c"],
+            "by_method": by_method}
+
+
+def close_day(conn, opening_cash, counted_cash, username="admin",
+              day=None, note=""):
+    """Count the drawer and record expected vs counted vs difference."""
+    if counted_cash is None or float(counted_cash) < 0:
+        raise ValueError("اكتب المبلغ اللي عديته في الدرج")
+    if float(opening_cash or 0) < 0:
+        raise ValueError("الرصيد الافتتاحي لا يمكن أن يكون سالبًا")
+    summary = day_summary(conn, day, opening_cash)
+    counted = round(float(counted_cash), 2)
+    difference = round(counted - summary["expected_cash"], 2)
+    conn.execute(
+        "INSERT INTO day_closings(day,opening_cash,cash_sales,"
+        "cash_debt_collected,cash_returns,expected_cash,counted_cash,"
+        "difference,username,note) VALUES(?,?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(day) DO UPDATE SET opening_cash=excluded.opening_cash,"
+        " cash_sales=excluded.cash_sales,"
+        " cash_debt_collected=excluded.cash_debt_collected,"
+        " cash_returns=excluded.cash_returns,"
+        " expected_cash=excluded.expected_cash,"
+        " counted_cash=excluded.counted_cash,"
+        " difference=excluded.difference, username=excluded.username,"
+        " note=excluded.note, created_at=CURRENT_TIMESTAMP",
+        (summary["day"], summary["opening_cash"], summary["cash_sales"],
+         summary["cash_debt_collected"], summary["cash_returns"],
+         summary["expected_cash"], counted, difference, username,
+         note or ""))
+    conn.commit()
+    audit(conn, username, "day_closed",
+          f"{summary['day']} متوقع {summary['expected_cash']:.0f}"
+          f" معدود {counted:.0f} فرق {difference:.0f}")
+    return {**summary, "counted_cash": counted, "difference": difference}
+
+
+def list_closings(conn, limit=30):
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM day_closings ORDER BY day DESC LIMIT ?", (limit,))]
+
+
+def closing_text(result, currency="ج.م"):
+    lines = [f"تقفيل يوم {result['day']}", "-" * 32,
+             f"رصيد افتتاحي: {_fmt(result['opening_cash'])} {currency}",
+             f"مبيعات كاش: {_fmt(result['cash_sales'])} {currency}",
+             f"سداد آجل كاش: {_fmt(result['cash_debt_collected'])} {currency}",
+             f"مرتجعات: -{_fmt(result['cash_returns'])} {currency}",
+             f"المتوقع في الدرج: {_fmt(result['expected_cash'])} {currency}"]
+    if result.get("counted_cash") is not None:
+        lines += [f"المعدود فعليًا: {_fmt(result['counted_cash'])} {currency}",
+                  f"الفرق: {_fmt(result['difference'])} {currency}"]
+    lines += [f"فواتير اليوم: {result['invoice_count']}",
+              f"صافي مبيعات اليوم: {_fmt(result['sales_total'])} {currency}",
+              "SISTMAWY"]
+    return "\n".join(lines)
 
 
 # ---------- Receipts (80mm thermal) ----------
@@ -1593,10 +1964,10 @@ def parse_product_import(path):
             price = float(get("price") or 0)
             qty = int(float(get("qty") or 0))
             min_qty = int(float(get("min_qty") or 5))
-            if cost < 0 or price < 0 or qty < 0:
+            if cost < 0 or price <= 0 or qty < 0:
                 raise ValueError
         except ValueError:
-            errors.append(f"صف {n} ({name}): التكلفة أو السعر أو الكمية مش رقم صحيح، اتخطى")
+            errors.append(f"صف {n} ({name}): السعر لازم يكون أكبر من صفر والتكلفة والكمية مش سالبة، اتخطى")
             continue
         expiry = get("expiry_date")
         try:

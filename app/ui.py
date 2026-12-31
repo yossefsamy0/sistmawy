@@ -1,12 +1,13 @@
 """SISTMAWY desktop UI (PySide6, Arabic RTL, brand colors)."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QFont, QIcon, QPixmap
 import os
 import sys
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout,
                                QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMessageBox,
-                               QFileDialog, QPushButton, QSpinBox, QStackedWidget,
+                               QDateEdit, QFileDialog, QPushButton, QScrollArea, QSpinBox,
+                               QStackedWidget,
                                QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
@@ -181,7 +182,10 @@ class LoginDialog(QDialog):
 
     def try_login(self):
         user = core.login(self.conn, self.username.text().strip(), self.password.text())
-        if user == "locked":
+        if user == "inactive":
+            QMessageBox.warning(self, "حساب معطل",
+                                "الحساب ده معطل من المدير. كلم المدير يفعّله.")
+        elif user == "locked":
             QMessageBox.warning(self, "مقفول",
                                 "الحساب اتقفل 10 دقائق بعد محاولات فاشلة كتير")
         elif user:
@@ -194,14 +198,20 @@ class LoginDialog(QDialog):
 class MainWindow(QMainWindow):
     PAGES = ["لوحة التحكم", "نقطة البيع POS", "المنتجات", "المخزون",
              "العملاء والموردين", "الديون والآجل", "المشتريات",
-             "التقارير", "الإعدادات"]
+             "تقفيل اليوم والخزنة", "التقارير", "الإعدادات"]
 
     def __init__(self, conn, user):
         super().__init__()
         self.conn, self.user = conn, user
         self.cart = {}  # product_id -> qty
         self.setWindowTitle("SISTMAWY — سيستماوي")
-        self.resize(1280, 800)
+        # Shop screens are usually 1366x768: fit inside, never clip.
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        if avail:
+            self.resize(min(1280, avail.width()), min(800, avail.height()))
+        else:
+            self.resize(1180, 700)
         if os.path.exists(ICON): self.setWindowIcon(QIcon(ICON))
         root = QWidget()
         self.setCentralWidget(root)
@@ -222,7 +232,7 @@ class MainWindow(QMainWindow):
         sl.addSpacing(18)
         self.nav_buttons = []
         areas = ["dashboard", "pos", "products", "inventory", "parties",
-                 "debts", "purchases", "reports", "settings"]
+                 "debts", "purchases", "closing", "reports", "settings"]
         for i, name in enumerate(self.PAGES):
             if not core.can(user["role"], areas[i]):
                 b = QPushButton(name + " (للمدير)", objectName="nav")
@@ -241,8 +251,12 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.builders = [self.page_dashboard, self.page_pos, self.page_products,
                          self.page_inventory, self.page_parties, self.page_debts,
-                         self.page_purchases, self.page_reports,
-                         self.page_settings]
+                         self.page_purchases, self.page_closing,
+                         self.page_reports, self.page_settings]
+        self.report_period = "all"
+        self.report_from = self.report_to = None
+        self.sales_search_text = ""
+        self.sales_page = 1
         self.page_widgets = [None] * len(self.PAGES)
         # One placeholder per page: without them insertWidget(5) on a
         # 1-page stack appends at index 1 and setCurrentIndex(5) is a
@@ -256,7 +270,13 @@ class MainWindow(QMainWindow):
     def show_page(self, idx):
         for i, b in enumerate(self.nav_buttons):
             b.setChecked(i == idx)
-        widget = self.builders[idx]()
+        page = self.builders[idx]()
+        # Every page scrolls: on 1366x768 settings/POS/reports used to
+        # be cut off at the bottom with no way to reach the rest.
+        widget = QScrollArea()
+        widget.setWidgetResizable(True)
+        widget.setFrameShape(QFrame.NoFrame)
+        widget.setWidget(page)
         old = self.stack.widget(idx)
         self.stack.insertWidget(idx, widget)
         self.stack.removeWidget(old)
@@ -295,7 +315,7 @@ class MainWindow(QMainWindow):
             r.addWidget(QLabel(day))
             bar = QFrame()
             bar.setFixedHeight(18)
-            bar.setFixedWidth(max(8, int(520 * v / max_v)))
+            bar.setFixedWidth(max(8, int(360 * v / max_v)))
             bar.setStyleSheet(f"background:{LIME};border-radius:6px;")
             r.addWidget(bar)
             r.addWidget(QLabel(money(v)))
@@ -539,10 +559,21 @@ class MainWindow(QMainWindow):
     def print_sale(self, sale_id):
         try:
             printing.print_receipt(self.conn, sale_id)
+        except printing.PrinterMissingError as e:
+            answer = QMessageBox.question(
+                self, "الطابعة مش موجودة",
+                f"{e}\n\nالبيعة اتسجلت والفاتورة محفوظة في السجل."
+                "\nتحفظها PDF دلوقتي؟")
+            if answer == QMessageBox.Yes:
+                self.pdf_sale(sale_id)
         except Exception as e:
             core.log_error(e, "print receipt")
-            QMessageBox.warning(self, "الطباعة", core.friendly_error(e) +
-                                "\nاتأكد إن الطابعة متوصلة ومختارة من الإعدادات.")
+            answer = QMessageBox.question(
+                self, "الطباعة ما تمتش",
+                core.friendly_error(e) +
+                "\nالفاتورة محفوظة في السجل. تحفظها PDF دلوقتي؟")
+            if answer == QMessageBox.Yes:
+                self.pdf_sale(sale_id)
 
     def preview_sale(self, sale_id):
         try:
@@ -585,6 +616,12 @@ class MainWindow(QMainWindow):
             form.addRow(label, field)
         add = QPushButton("إضافة منتج", objectName="primary")
         add.clicked.connect(self.add_product)
+        self.editing_product_id = None
+        self.edit_btn = QPushButton("تعديل المنتج المحدد")
+        self.edit_btn.clicked.connect(self.load_product_for_edit)
+        self.save_edit_btn = QPushButton("حفظ التعديل", objectName="primary")
+        self.save_edit_btn.setEnabled(False)
+        self.save_edit_btn.clicked.connect(self.save_product_edit)
         self.prod_search = QLineEdit(placeholderText="بحث…")
         self.prod_search.textChanged.connect(self.refresh_products)
         self.prod_table = make_table(
@@ -601,6 +638,12 @@ class MainWindow(QMainWindow):
         delete.clicked.connect(self.delete_product)
         lay.addLayout(form)
         lay.addWidget(add)
+        edit_row = QHBoxLayout()
+        edit_row.addWidget(self.edit_btn)
+        edit_row.addWidget(self.save_edit_btn)
+        lay.addLayout(edit_row)
+        lay.addWidget(QLabel("اختار منتج من الجدول ودوس «تعديل المنتج المحدد»"
+                             " عشان تصلح سعره أو مقاسه أو أي حقل"))
         lay.addLayout(import_btns)
         lay.addWidget(self.prod_search)
         lay.addWidget(self.prod_table)
@@ -628,6 +671,50 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "خطأ", core.friendly_error(e))
             return
         self.refresh_products()
+
+    def load_product_for_edit(self):
+        row = self.prod_table.currentRow()
+        if row < 0 or row >= len(self.products):
+            QMessageBox.information(self, "تعديل منتج", "اختار منتج الأول")
+            return
+        p = self.products[row]
+        self.editing_product_id = p["id"]
+        self.p_name.setText(p["name"] or "")
+        self.p_category.setText(p["category"] or "")
+        self.p_size.setText(p["size"] or "")
+        self.p_color.setText(p["color"] or "")
+        self.p_barcode.setText(p["barcode"] or "")
+        self.p_cost.setText(f"{p['cost']:g}")
+        self.p_price.setText(f"{p['price']:g}")
+        self.p_qty.setValue(int(p["qty"]))
+        self.p_expiry.setText(p.get("expiry_date") or "")
+        self.save_edit_btn.setEnabled(True)
+        QMessageBox.information(
+            self, "تعديل منتج",
+            f"بتعدل «{p['name']}». غيّر اللي عايزه ودوس «حفظ التعديل».")
+
+    def save_product_edit(self):
+        if not self.editing_product_id:
+            return
+        try:
+            core.update_product(
+                self.conn, self.editing_product_id,
+                self.p_name.text().strip(), self.p_category.text().strip(),
+                self.p_size.text().strip(), self.p_color.text().strip(),
+                self.p_barcode.text().strip(),
+                float(self.p_cost.text() or 0),
+                float(self.p_price.text() or 0), self.p_qty.value(),
+                min_qty=next((x['min_qty'] for x in self.products
+                              if x['id'] == self.editing_product_id), 5),
+                expiry_date=self.p_expiry.text().strip() or None)
+        except Exception as e:
+            core.log_error(e, "edit product")
+            QMessageBox.warning(self, "خطأ", core.friendly_error(e))
+            return
+        self.editing_product_id = None
+        self.save_edit_btn.setEnabled(False)
+        self.refresh_products()
+        QMessageBox.information(self, "تم", "اتحفظ تعديل المنتج")
 
     def delete_product(self):
         row = self.prod_table.currentRow()
@@ -1024,38 +1111,154 @@ class MainWindow(QMainWindow):
         self.refresh_purchases()
         QMessageBox.information(self, "تم", "اتسجل الشراء وزاد المخزون")
 
+    # ---------- Day closing / drawer ----------
+    def page_closing(self):
+        w, lay = self.page_wrap("تقفيل اليوم والخزنة")
+        lay.addWidget(QLabel(
+            "عدّ الدرج آخر اليوم وقارن: المتوقع من مبيعات الكاش وسداد "
+            "الآجل ناقص المرتجعات، والفرق يبان على طول."))
+        form = QFormLayout()
+        self.close_opening = QLineEdit(
+            placeholderText="الفكة اللي بدأت بيها اليوم في الدرج")
+        self.close_counted = QLineEdit(
+            placeholderText="المبلغ اللي عديته في الدرج فعليًا")
+        self.close_note = QLineEdit(placeholderText="ملحوظة (اختياري)")
+        form.addRow("الرصيد الافتتاحي", self.close_opening)
+        form.addRow("المعدود في الدرج", self.close_counted)
+        form.addRow("ملحوظة", self.close_note)
+        lay.addLayout(form)
+        self.close_result = QLabel("", objectName="cardValue")
+        lay.addWidget(self.close_result)
+        btns = QHBoxLayout()
+        preview = QPushButton("احسب المتوقع")
+        preview.clicked.connect(lambda: self.do_close_day(save=False))
+        close_btn = QPushButton("تقفيل اليوم وحفظ", objectName="primary")
+        close_btn.clicked.connect(lambda: self.do_close_day(save=True))
+        btns.addWidget(preview)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+        lay.addWidget(QLabel("تقارير تقفيل سابقة", objectName="title"))
+        self.closings_table = make_table(
+            ["اليوم", "افتتاحي", "مبيعات كاش", "سداد كاش", "مرتجعات",
+             "المتوقع", "المعدود", "الفرق", "بواسطة"])
+        lay.addWidget(self.closings_table)
+        self.refresh_closings()
+        self.do_close_day(save=False, quiet=True)
+        return w
+
+    def refresh_closings(self):
+        fill_table(self.closings_table, [
+            [c["day"], money(c["opening_cash"]), money(c["cash_sales"]),
+             money(c["cash_debt_collected"]), money(c["cash_returns"]),
+             money(c["expected_cash"]),
+             money(c["counted_cash"]) if c["counted_cash"] is not None else "-",
+             money(c["difference"]) if c["difference"] is not None else "-",
+             c["username"] or "-"] for c in core.list_closings(self.conn)])
+
+    def do_close_day(self, save, quiet=False):
+        try:
+            opening = float(self.close_opening.text() or 0)
+        except ValueError:
+            if not quiet:
+                QMessageBox.warning(self, "تقفيل اليوم",
+                                    "الرصيد الافتتاحي لازم يكون رقم")
+            return
+        if not save:
+            r = core.day_summary(self.conn, opening_cash=opening)
+            self.close_result.setText(
+                f"المتوقع في الدرج: {money(r['expected_cash'])}"
+                f"  (افتتاحي {money(r['opening_cash'])} + كاش "
+                f"{money(r['cash_sales'])} + سداد "
+                f"{money(r['cash_debt_collected'])} - مرتجعات "
+                f"{money(r['cash_returns'])})")
+            return
+        try:
+            counted = float(self.close_counted.text())
+        except ValueError:
+            QMessageBox.warning(self, "تقفيل اليوم",
+                                "اكتب المبلغ اللي عديته في الدرج")
+            return
+        try:
+            r = core.close_day(self.conn, opening, counted,
+                               self.user["username"],
+                               note=self.close_note.text().strip())
+        except ValueError as e:
+            QMessageBox.warning(self, "تقفيل اليوم", str(e))
+            return
+        diff = r["difference"]
+        verdict = ("الدرج مظبوط على المتوقع" if diff == 0 else
+                   f"فيه زيادة {money(diff)}" if diff > 0 else
+                   f"فيه عجز {money(-diff)}")
+        self.close_result.setText(
+            f"المتوقع {money(r['expected_cash'])} — المعدود "
+            f"{money(r['counted_cash'])} — {verdict}")
+        self.refresh_closings()
+        QMessageBox.information(
+            self, "اتقفل اليوم",
+            core.closing_text(r, CURRENCY) + f"\n{verdict}")
+
     # ---------- Reports ----------
     def page_reports(self):
-        r = core.reports(self.conn)
         w, lay = self.page_wrap("التقارير")
-        row = QHBoxLayout()
-        for title, value in [("صافي المبيعات", money(r["total"])),
-                             ("إجمالي الربح الصافي", money(r["profit"])),
-                             ("عدد الفواتير", str(r["count"])),
-                             ("المرتجعات", money(r["returns_total"])),
-                             ("الخصومات", money(r["discount_total"]))]:
-            c, _ = card(title, value)
-            row.addWidget(c)
-        lay.addLayout(row)
+        # Period filter: today / week / month / custom / all time.
+        filt = QHBoxLayout()
+        self.period_combo = QComboBox()
+        for label, key in [("من أول ما ركبت", "all"), ("النهاردة", "today"),
+                           ("آخر 7 أيام", "week"), ("الشهر ده", "month"),
+                           ("فترة مخصصة", "custom")]:
+            self.period_combo.addItem(label, key)
+        idx = self.period_combo.findData(self.report_period)
+        if idx >= 0:
+            self.period_combo.setCurrentIndex(idx)
+        self.period_from = QDateEdit(QDate.currentDate().addDays(-30))
+        self.period_to = QDateEdit(QDate.currentDate())
+        for d in (self.period_from, self.period_to):
+            d.setCalendarPopup(True)
+            d.setDisplayFormat("yyyy-MM-dd")
+            d.setEnabled(self.report_period == "custom")
+        apply_btn = QPushButton("عرض الفترة", objectName="primary")
+        apply_btn.clicked.connect(self.apply_report_period)
+        filt.addWidget(QLabel("الفترة"))
+        filt.addWidget(self.period_combo)
+        filt.addWidget(QLabel("من"))
+        filt.addWidget(self.period_from)
+        filt.addWidget(QLabel("لحد"))
+        filt.addWidget(self.period_to)
+        filt.addWidget(apply_btn)
+        lay.addLayout(filt)
+        self.report_cards_row = QHBoxLayout()
+        lay.addLayout(self.report_cards_row)
         lay.addWidget(QLabel("حسب طريقة الدفع", objectName="title"))
-        t1 = make_table(["طريقة الدفع", "فواتير", "الإجمالي"])
-        fill_table(t1, [[p["payment"], p["c"], money(p["t"])] for p in r["by_payment"]])
-        lay.addWidget(t1)
+        self.pay_table = make_table(["طريقة الدفع", "حركات", "الإجمالي"])
+        lay.addWidget(self.pay_table)
         lay.addWidget(QLabel("الأكثر مبيعًا", objectName="title"))
-        t2 = make_table(["المنتج", "الكمية المباعة", "الإجمالي"])
-        fill_table(t2, [[p["name"], p["q"], money(p["t"])] for p in r["top"]])
-        lay.addWidget(t2)
+        self.top_table = make_table(["المنتج", "الكمية المباعة", "الإجمالي"])
+        lay.addWidget(self.top_table)
         lay.addWidget(QLabel("سجل الفواتير", objectName="title"))
-        t3 = make_table(["رقم", "اليوم", "العميل", "الدفع", "قبل الخصم",
-                         "الخصم", "الإجمالي", "مرتجع", "الحالة"])
-        fill_table(t3, [[s["id"], s["day"], s["customer"] or "-", s["payment"],
-                         money(s["subtotal"] or s["total"]),
-                         money(s["discount_amount"] or 0), money(s["total"]),
-                         money(s["returned_total"] or 0),
-                         s["status"] or core.SALE_ACTIVE] for s in r["sales"]])
-        self.sales_table = t3
-        self.sales_rows = r["sales"]
-        lay.addWidget(t3)
+        search_row = QHBoxLayout()
+        self.sales_search = QLineEdit(
+            placeholderText="ابحث برقم الفاتورة أو العميل أو التاريخ أو الكاشير…")
+        self.sales_search.setText(self.sales_search_text)
+        self.sales_search.returnPressed.connect(self.apply_sales_search)
+        search_btn = QPushButton("بحث")
+        search_btn.clicked.connect(self.apply_sales_search)
+        search_row.addWidget(self.sales_search)
+        search_row.addWidget(search_btn)
+        lay.addLayout(search_row)
+        self.sales_table = make_table(
+            ["رقم", "اليوم", "العميل", "الدفع", "قبل الخصم",
+             "الخصم", "الإجمالي", "مرتجع", "الحالة"])
+        lay.addWidget(self.sales_table)
+        pager = QHBoxLayout()
+        prev_btn = QPushButton("الصفحة اللي قبلها")
+        prev_btn.clicked.connect(lambda: self.turn_sales_page(-1))
+        next_btn = QPushButton("الصفحة اللي بعدها")
+        next_btn.clicked.connect(lambda: self.turn_sales_page(1))
+        self.sales_page_label = QLabel("")
+        pager.addWidget(prev_btn)
+        pager.addWidget(self.sales_page_label)
+        pager.addWidget(next_btn)
+        lay.addLayout(pager)
         btns = QHBoxLayout()
         for label, fn in [("إعادة طباعة الفاتورة المحددة", self.print_sale),
                           ("معاينة قبل الطباعة", self.preview_sale),
@@ -1066,7 +1269,75 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _, f=fn: self._selected_sale(f))
             btns.addWidget(b)
         lay.addLayout(btns)
+        self.refresh_reports()
         return w
+
+    def apply_report_period(self):
+        self.report_period = self.period_combo.currentData()
+        custom = self.report_period == "custom"
+        self.period_from.setEnabled(custom)
+        self.period_to.setEnabled(custom)
+        if custom:
+            self.report_from = self.period_from.date().toString("yyyy-MM-dd")
+            self.report_to = self.period_to.date().toString("yyyy-MM-dd")
+            if self.report_from > self.report_to:
+                QMessageBox.warning(self, "الفترة",
+                                    "تاريخ البداية بعد تاريخ النهاية")
+                return
+        else:
+            self.report_from, self.report_to = core.period_range(
+                self.report_period)
+        self.refresh_reports()
+
+    def apply_sales_search(self):
+        self.sales_search_text = self.sales_search.text().strip()
+        self.sales_page = 1
+        self.refresh_sales_log()
+
+    def turn_sales_page(self, delta):
+        self.sales_page = max(1, self.sales_page + delta)
+        self.refresh_sales_log()
+
+    def refresh_sales_log(self):
+        rows, total = core.search_sales(
+            self.conn, self.sales_search_text, self.sales_page, 25)
+        if not rows and total and self.sales_page > 1:
+            self.sales_page -= 1
+            rows, total = core.search_sales(
+                self.conn, self.sales_search_text, self.sales_page, 25)
+        self.sales_rows = rows
+        fill_table(self.sales_table, [
+            [s["id"], s["day"], s["customer"] or "-", s["payment"],
+             money(s["subtotal"] or s["total"]),
+             money(s["discount_amount"] or 0), money(s["total"]),
+             money(s["returned_total"] or 0),
+             s["status"] or core.SALE_ACTIVE] for s in rows])
+        pages = max(1, -(-total // 25))
+        self.sales_page_label.setText(
+            f"صفحة {self.sales_page} من {pages} — {total} فاتورة")
+
+    def refresh_reports(self):
+        r = core.reports(self.conn, self.report_from, self.report_to)
+        while self.report_cards_row.count():
+            item = self.report_cards_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        period_label = {"all": "من أول ما ركبت", "today": "النهاردة",
+                        "week": "آخر 7 أيام", "month": "الشهر ده",
+                        "custom": "الفترة المختارة"}[self.report_period]
+        for title, value in [
+                (f"صافي المبيعات ({period_label})", money(r["total"])),
+                (f"مكسب الفترة ({period_label})", money(r["profit"])),
+                ("عدد الفواتير", str(r["count"])),
+                ("المرتجعات", money(r["returns_total"])),
+                ("الخصومات", money(r["discount_total"]))]:
+            c, _ = card(title, value)
+            self.report_cards_row.addWidget(c)
+        fill_table(self.pay_table, [[p["payment"], p["c"], money(p["t"])]
+                                    for p in r["by_payment"]])
+        fill_table(self.top_table, [[p["name"], p["q"], money(p["t"])]
+                                    for p in r["top"]])
+        self.refresh_sales_log()
 
     def _selected_sale(self, fn):
         row = self.sales_table.currentRow()
@@ -1128,7 +1399,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "تم المرتجع",
                 f"رجع للمخزون، وقيمة المرتجع {money(refund)}")
-            self.show_page(7)
+            self.show_page(8)
         ok.clicked.connect(do_return)
         dlg.exec()
 
@@ -1150,7 +1421,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "إلغاء فاتورة", str(e))
             return
         QMessageBox.information(self, "تم", "اتلغت الفاتورة ورجع المخزون")
-        self.show_page(7)
+        self.show_page(8)
 
     # ---------- Settings ----------
     def page_settings(self):
@@ -1202,12 +1473,30 @@ class MainWindow(QMainWindow):
         form.addRow("لون الخلفية (hex)", self.theme_bg)
         save = QPushButton("حفظ", objectName="primary")
         save.clicked.connect(self.save_settings)
-        backup = QPushButton("نسخ احتياطي لقاعدة البيانات")
-        backup.clicked.connect(lambda: QMessageBox.information(
-            self, "نسخ احتياطي", f"اتحفظ في:\n{core.backup()}"))
         lay.addLayout(form)
         lay.addWidget(save)
-        lay.addWidget(backup)
+        lay.addWidget(QLabel("النسخ الاحتياطي والاسترجاع", objectName="title"))
+        lay.addWidget(QLabel(
+            "كل نسخة باسمها وتوقيتها ومش بتتكتب فوق اللي قبلها. "
+            "اختار فولدر على فلاشة أو Drive عشان النسخ ما تبقاش "
+            "على نفس الجهاز بس."))
+        self.backup_folder_label = QLabel(
+            f"فولدر النسخ الحالي: {core.backup_folder(self.conn)}")
+        lay.addWidget(self.backup_folder_label)
+        backup_btns = QHBoxLayout()
+        backup = QPushButton("عمل نسخة احتياطية دلوقتي", objectName="primary")
+        backup.clicked.connect(self.do_backup)
+        choose_folder = QPushButton("اختيار فولدر النسخ")
+        choose_folder.clicked.connect(self.choose_backup_folder)
+        backup_btns.addWidget(backup)
+        backup_btns.addWidget(choose_folder)
+        lay.addLayout(backup_btns)
+        self.backups_table = make_table(["النسخة", "التوقيت", "الحجم"])
+        lay.addWidget(self.backups_table)
+        restore = QPushButton("استرجاع النسخة المحددة")
+        restore.clicked.connect(self.do_restore)
+        lay.addWidget(restore)
+        self.refresh_backups()
         lay.addWidget(QLabel("الأمان", objectName="title"))
         pw_form = QFormLayout()
         self.old_pw = QLineEdit()
@@ -1220,6 +1509,36 @@ class MainWindow(QMainWindow):
         change.clicked.connect(self.do_change_password)
         lay.addLayout(pw_form)
         lay.addWidget(change)
+        lay.addWidget(QLabel("إدارة المستخدمين", objectName="title"))
+        lay.addWidget(QLabel(
+            "اعمل حساب لكل كاشير عشان كل بيعة تبقى باسم اللي باعها، "
+            "مش كله على حساب صاحب المحل."))
+        user_form = QFormLayout()
+        self.new_username = QLineEdit(placeholderText="اسم مستخدم الكاشير")
+        self.new_user_pw = QLineEdit(placeholderText="8 حروف على الأقل")
+        self.new_user_pw.setEchoMode(QLineEdit.Password)
+        self.new_user_role = QComboBox()
+        self.new_user_role.addItems(core.ROLES)
+        self.new_user_role.setCurrentText("كاشير")
+        user_form.addRow("اسم المستخدم", self.new_username)
+        user_form.addRow("كلمة المرور", self.new_user_pw)
+        user_form.addRow("الدور", self.new_user_role)
+        lay.addLayout(user_form)
+        add_user = QPushButton("إضافة مستخدم", objectName="primary")
+        add_user.clicked.connect(self.do_create_user)
+        lay.addWidget(add_user)
+        self.users_table = make_table(["المستخدم", "الدور", "الحالة"])
+        lay.addWidget(self.users_table)
+        user_btns = QHBoxLayout()
+        for label, fn in [("تعطيل / تفعيل المحدد", self.do_toggle_user),
+                          ("تغيير دور المحدد", self.do_change_role),
+                          ("إعادة تعيين كلمة مرور المحدد",
+                           self.do_reset_password)]:
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            user_btns.addWidget(b)
+        lay.addLayout(user_btns)
+        self.refresh_users()
         lay.addWidget(QLabel("سجل التدقيق (آخر 30 حركة)", objectName="title"))
         audit_table = make_table(["الوقت", "المستخدم", "الحركة", "تفاصيل"])
         rows = self.conn.execute(
@@ -1230,6 +1549,155 @@ class MainWindow(QMainWindow):
         lay.addStretch()
         return w
 
+
+    def refresh_backups(self):
+        self.backup_rows = core.list_backups(self.conn)
+        fill_table(self.backups_table, [
+            [b["name"], b["mtime"].replace("T", " "),
+             f"{b['size'] / 1024:.0f} KB"] for b in self.backup_rows])
+
+    def do_backup(self):
+        try:
+            dest = core.backup(conn=self.conn)
+        except Exception as e:
+            core.log_error(e, "backup")
+            QMessageBox.warning(self, "نسخ احتياطي", core.friendly_error(e))
+            return
+        self.refresh_backups()
+        QMessageBox.information(self, "نسخ احتياطي", f"اتحفظت نسخة في:\n{dest}")
+
+    def choose_backup_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "اختار فولدر النسخ الاحتياطي (فلاشة أو Drive)")
+        if not folder:
+            return
+        core.set_setting(self.conn, "backup_folder", folder)
+        self.backup_folder_label.setText(f"فولدر النسخ الحالي: {folder}")
+        self.refresh_backups()
+        QMessageBox.information(
+            self, "فولدر النسخ",
+            "النسخ الجاية هتتحفظ في الفولدر ده. اعمل نسخة دلوقتي للتأكد.")
+
+    def do_restore(self):
+        row = self.backups_table.currentRow()
+        if row < 0 or row >= len(self.backup_rows):
+            QMessageBox.information(self, "استرجاع", "اختار نسخة الأول")
+            return
+        chosen = self.backup_rows[row]
+        answer = QMessageBox.question(
+            self, "استرجاع نسخة احتياطية",
+            f"ترجع بياناتك لنسخة {chosen['name']}؟\n"
+            "هيتعمل نسخة أمان من بياناتك الحالية الأول، "
+            "وبعدين البرنامج هيعيد فتح قاعدة البيانات.")
+        if answer != QMessageBox.Yes:
+            return
+        db_path = core.DB_PATH
+        self.conn.close()
+        try:
+            safety = core.restore_backup(chosen["path"], db_path)
+        except Exception as e:
+            core.log_error(e, "restore backup")
+            self.conn = core.init_db(seed=False)
+            QMessageBox.warning(self, "استرجاع", core.friendly_error(e))
+            return
+        self.conn = core.init_db(seed=False)
+        core.audit(self.conn, self.user["username"], "backup_restored",
+                   chosen["path"])
+        QMessageBox.information(
+            self, "تم الاسترجاع",
+            "رجعت بياناتك من النسخة المختارة."
+            + (f"\nنسخة الأمان من بياناتك اللي قبلها في:\n{safety}"
+               if safety else ""))
+        self.show_page(9)
+
+    def refresh_users(self):
+        self.user_rows = core.list_users(self.conn)
+        fill_table(self.users_table, [
+            [u["username"], u["role"],
+             "شغال" if u["active"] else "معطل"] for u in self.user_rows])
+
+    def _selected_user(self):
+        row = self.users_table.currentRow()
+        if row < 0 or row >= len(self.user_rows):
+            QMessageBox.information(self, "المستخدمين", "اختار مستخدم الأول")
+            return None
+        return self.user_rows[row]
+
+    def do_create_user(self):
+        try:
+            core.create_user(self.conn, self.new_username.text(),
+                             self.new_user_pw.text(),
+                             self.new_user_role.currentText(),
+                             self.user["username"])
+        except Exception as e:
+            QMessageBox.warning(self, "إضافة مستخدم", core.friendly_error(e))
+            return
+        self.new_username.clear()
+        self.new_user_pw.clear()
+        self.refresh_users()
+        QMessageBox.information(self, "تم", "اتعمل الحساب ويقدر يدخل بيه دلوقتي")
+
+    def do_toggle_user(self):
+        u = self._selected_user()
+        if not u:
+            return
+        try:
+            core.set_user_active(self.conn, u["id"], not u["active"],
+                                 self.user["username"])
+        except ValueError as e:
+            QMessageBox.warning(self, "المستخدمين", str(e))
+            return
+        self.refresh_users()
+
+    def do_change_role(self):
+        u = self._selected_user()
+        if not u:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"دور {u['username']}")
+        lay = QVBoxLayout(dlg)
+        role = QComboBox()
+        role.addItems(core.ROLES)
+        role.setCurrentText(u["role"])
+        lay.addWidget(role)
+        ok = QPushButton("حفظ الدور", objectName="primary")
+        lay.addWidget(ok)
+        def save():
+            try:
+                core.set_user_role(self.conn, u["id"], role.currentText(),
+                                   self.user["username"])
+            except ValueError as e:
+                QMessageBox.warning(dlg, "الدور", str(e))
+                return
+            dlg.accept()
+            self.refresh_users()
+        ok.clicked.connect(save)
+        dlg.exec()
+
+    def do_reset_password(self):
+        u = self._selected_user()
+        if not u:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"كلمة مرور جديدة — {u['username']}")
+        lay = QVBoxLayout(dlg)
+        pw = QLineEdit(placeholderText="8 حروف على الأقل")
+        pw.setEchoMode(QLineEdit.Password)
+        lay.addWidget(pw)
+        ok = QPushButton("حفظ كلمة المرور", objectName="primary")
+        lay.addWidget(ok)
+        def save():
+            try:
+                core.admin_reset_password(self.conn, u["id"], pw.text(),
+                                          self.user["username"])
+            except ValueError as e:
+                QMessageBox.warning(dlg, "كلمة المرور", str(e))
+                return
+            dlg.accept()
+            QMessageBox.information(self, "تم",
+                                    f"اتغيرت كلمة مرور {u['username']}")
+        ok.clicked.connect(save)
+        dlg.exec()
 
     def save_settings(self):
         core.set_setting(self.conn, "shop_name", self.shop_name.text())

@@ -19,6 +19,32 @@ def available_printers():
     return [p.printerName() for p in QPrinterInfo.availablePrinters()]
 
 
+class PrinterMissingError(Exception):
+    """No usable printer: the cashier must be told, never silent."""
+
+
+def require_printer(conn, printer_name=None):
+    """Resolve the printer to use or raise PrinterMissingError (Arabic)."""
+    available = available_printers()
+    name = printer_name
+    if name is None:
+        name = core.get_setting(conn, "printer_name", "")
+    if name:
+        if name not in available:
+            raise PrinterMissingError(
+                f"الطابعة «{name}» مش موجودة على الجهاز. "
+                "اتأكد إنها متوصلة وشغالة، أو اختار طابعة تانية من "
+                "الإعدادات، أو احفظ الفاتورة PDF.")
+        return name
+    default = default_printer_name()
+    if not default or not available:
+        raise PrinterMissingError(
+            "الطابعة مش موجودة: مفيش طابعة متعرفة على الجهاز. "
+            "وصّل الطابعة وعرّفها في ويندوز واختارها من الإعدادات، "
+            "أو احفظ الفاتورة PDF دلوقتي.")
+    return default
+
+
 def default_printer_name():
     info = QPrinterInfo.defaultPrinter()
     return info.printerName() if not info.isNull() else ""
@@ -116,7 +142,7 @@ def _html_document(html, printer=None):
 
 def print_html(conn, html, audit_action="document_printed", details=""):
     """Print any 80mm HTML document (repayment receipt, statement)."""
-    name = core.get_setting(conn, "printer_name", "")
+    name = require_printer(conn)
     printer = _make_printer(name)
     _render(_html_document(html, printer), printer)
     core.audit(conn, "print", audit_action, details)
@@ -155,9 +181,7 @@ def preview_receipt(parent, conn, sale_id):
 def print_receipt(conn, sale_id, printer_name=None):
     """Send the receipt straight to the chosen/default printer."""
     data = core.receipt_data(conn, sale_id)
-    name = printer_name
-    if name is None:
-        name = core.get_setting(conn, "printer_name", "")
+    name = require_printer(conn, printer_name)
     paper = receipt_paper(conn)
     printer = _make_printer(name, paper)
     doc = _document(data, paper, printer)

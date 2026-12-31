@@ -791,7 +791,7 @@ def test_migration_v6_to_v7_tendered_backfill_old_receipt():
     conn.execute("PRAGMA user_version=6")
     conn.commit(); conn.close()
     conn = core.init_db(path, seed=False)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     d = core.receipt_data(conn, sid)
     # Old receipt still shows 500 tendered / 150 change, not 350.
     assert d["payments"][0]["amount"] == 500 and d["change"] == 150
@@ -806,3 +806,132 @@ def test_printing_single_page_no_page_number():
     assert ".print_(" not in src
     assert "drawContents" in src and "_render" in src
     assert "_shrink_roll_to_content" in src
+
+
+def test_price_validation_and_product_edit():
+    conn = fresh()
+    for cost, price in [(10, 0), (10, -5), (-1, 100)]:
+        try:
+            core.add_product(conn, "صنف", "", "", "", "9990", cost, price, 1)
+            assert False, (cost, price)
+        except ValueError:
+            pass
+    pid = core.add_product(conn, "قميص", "ملابس", "M", "أبيض", "9991",
+                           100, 200, 5)
+    core.update_product(conn, pid, "قميص قطن", "ملابس", "L", "أسود",
+                        "9991", 120, 260, 7, min_qty=2)
+    p = [x for x in core.list_products(conn) if x["id"] == pid][0]
+    assert (p["name"], p["size"], p["price"], p["qty"]) == \
+        ("قميص قطن", "L", 260, 7)
+    # Legacy zero-price product can never sell for free.
+    conn.execute("UPDATE products SET price=0 WHERE id=?", (pid,))
+    conn.commit()
+    try:
+        core.make_sale(conn, [(pid, 1)], "كاش")
+        assert False
+    except ValueError as e:
+        assert "سعر" in str(e)
+
+
+def test_invoice_search_and_pagination():
+    conn = fresh()
+    pid = core.find_by_barcode(conn, "1001")["id"]
+    core.update_qty(conn, pid, 100)
+    for _ in range(30):
+        core.make_sale(conn, [(pid, 1)], "كاش")
+    rows, total = core.search_sales(conn, "", 1, 25)
+    assert total >= 38 and len(rows) == 25
+    rows2, _ = core.search_sales(conn, "", 2, 25)
+    assert rows2 and rows2[0]["id"] < rows[-1]["id"]
+    found, n = core.search_sales(conn, "أحمد")
+    assert n == 0 or all("أحمد" in (r["customer"] or "") for r in found)
+    by_id, n = core.search_sales(conn, str(rows[0]["id"]))
+    assert any(r["id"] == rows[0]["id"] for r in by_id)
+
+
+def test_reports_period_filter():
+    conn = fresh()
+    all_r = core.reports(conn)
+    today = core.reports(conn, *core.period_range("today"))
+    month = core.reports(conn, *core.period_range("month"))
+    assert today["count"] <= month["count"] <= all_r["count"]
+    assert today["total"] <= all_r["total"]
+    past = core.reports(conn, "2000-01-01", "2000-01-31")
+    assert past["count"] == 0 and past["total"] == 0 and past["profit"] == 0
+
+
+def test_backup_multiple_and_restore():
+    folder = tempfile.mkdtemp()
+    db = os.path.join(folder, "live.db")
+    conn = core.init_db(db)
+    b1 = core.backup(db, conn, folder=os.path.join(folder, "backups"))
+    pid = core.list_products(conn)[0]["id"]
+    core.make_sale(conn, [(pid, 1)], "كاش")
+    b2 = core.backup(db, conn, folder=os.path.join(folder, "backups"))
+    assert b1 != b2 and os.path.exists(b1) and os.path.exists(b2)
+    assert len(core.list_backups(folder=os.path.join(folder, "backups"))) == 2
+    sales_before = conn.execute("SELECT COUNT(*) c FROM sales").fetchone()["c"]
+    conn.close()
+    safety = core.restore_backup(b1, db)
+    assert safety and os.path.exists(safety)
+    conn2 = core.init_db(db)
+    assert conn2.execute("SELECT COUNT(*) c FROM sales").fetchone()["c"] \
+        == sales_before - 1
+    bad = os.path.join(folder, "bad.db")
+    open(bad, "w").write("not a database")
+    try:
+        core.restore_backup(bad, db)
+        assert False
+    except ValueError:
+        pass
+
+
+def test_users_management_and_inactive_login():
+    conn = fresh()
+    uid = core.create_user(conn, "ahmed", "password1", "كاشير", "admin")
+    assert core.login(conn, "ahmed", "password1")["role"] == "كاشير"
+    core.set_user_active(conn, uid, False, "admin")
+    assert core.login(conn, "ahmed", "password1") == "inactive"
+    core.set_user_active(conn, uid, True, "admin")
+    core.admin_reset_password(conn, uid, "newpass123", "admin")
+    assert core.login(conn, "ahmed", "newpass123")
+    core.set_user_role(conn, uid, "مخزن", "admin")
+    assert core.can("مخزن", "inventory") and not core.can("مخزن", "pos")
+    admin_id = [u for u in core.list_users(conn)
+                if u["username"] == "admin"][0]["id"]
+    try:
+        core.set_user_active(conn, admin_id, False, "admin")
+        assert False
+    except ValueError:
+        pass
+
+
+def test_day_closing_expected_vs_counted():
+    conn = fresh()
+    pid = core.find_by_barcode(conn, "1001")["id"]  # 350
+    core.make_sale(conn, [(pid, 2)], "كاش", paid=1000)  # applied 700
+    core.make_sale(conn, [(pid, 1)], "كارت")
+    summary = core.day_summary(conn, opening_cash=200)
+    demo_cash = summary["cash_sales"]
+    assert demo_cash >= 700
+    result = core.close_day(conn, 200, summary["expected_cash"] - 50,
+                            "admin")
+    assert result["difference"] == -50
+    closings = core.list_closings(conn)
+    assert closings and closings[0]["difference"] == -50
+    assert "الفرق" in core.closing_text(result)
+
+
+def test_migration_v7_to_v8_users_and_closing():
+    folder = tempfile.mkdtemp()
+    os.makedirs(os.path.join(folder, "data"))
+    db = os.path.join(folder, "data", "old.db")
+    conn = core.init_db(db)
+    conn.execute("PRAGMA user_version=7")
+    conn.commit()
+    conn.close()
+    conn = core.init_db(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert core.list_users(conn) and core.list_closings(conn) == []
+    assert any("before-migration" in f
+               for f in os.listdir(os.path.join(folder, "backups")))
