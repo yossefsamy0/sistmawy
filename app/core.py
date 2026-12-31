@@ -8,9 +8,11 @@ import sqlite3
 import traceback
 from datetime import date, datetime, timedelta
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DB_PATH = os.path.join(BASE_DIR, "data", "sistmawy.db")
-LOG_PATH = os.path.join(BASE_DIR, "logs", "sistmawy.log")
+from . import paths
+
+BASE_DIR = paths.project_root()
+DB_PATH = paths.db_path()
+LOG_PATH = paths.log_path()
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
@@ -63,7 +65,7 @@ def friendly_error(exc):
         return ("مش قادر أوصل لملف على الجهاز. اتأكد إن فولدر البرنامج "
                 "مش للقراءة بس وإن فيه مساحة فاضية.")
     return ("حصل خطأ غير متوقع، والبرنامج لسه شغال. "
-            "لو اتكرر، ابعت ملف logs/sistmawy.log للدعم.")
+            "لو اتكرر، ابعت ملف sistmawy.log من فولدر logs للدعم.")
 
 
 def connect(db_path=DB_PATH):
@@ -1039,7 +1041,7 @@ def set_setting(conn, key, value):
 
 
 def backup(db_path=DB_PATH):
-    folder = os.path.join(BASE_DIR, "backups")
+    folder = paths.backups_dir()
     os.makedirs(folder, exist_ok=True)
     dest = os.path.join(folder, f"sistmawy-{date.today().isoformat()}.db")
     shutil.copyfile(db_path, dest)

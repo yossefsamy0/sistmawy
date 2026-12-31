@@ -1,0 +1,5 @@
+# Build-time only (not needed to run SISTMAWY).
+# Already present in the medstore venv on Youssef's laptop.
+# Install ONLY when internet use is approved:
+#   pip install -r requirements.txt -r requirements-build.txt
+PyInstaller>=6.0

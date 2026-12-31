@@ -11,11 +11,12 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFor
                                QWidget)
 
 from . import core
+from . import paths
 from . import printing
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ICON = os.path.join(BASE, "SISTMAWY.ico")
-LOGO = os.path.join(BASE, "assets", "logo.png")
+BASE = paths.resource_dir()
+ICON = paths.resource_path("SISTMAWY.ico")
+LOGO = paths.resource_path("assets", "logo.png")
 
 def logo_label(size):
     lab = QLabel()
@@ -1147,8 +1148,11 @@ def _install_error_handler(app):
 def run():
     global CURRENCY
     app = QApplication([])
+    app.setApplicationName(paths.APP_NAME)
+    app.setApplicationVersion(paths.APP_VERSION)
     _install_error_handler(app)
     try:
+        paths.ensure_legacy_db()
         conn = core.init_db(seed=False)
     except Exception as e:
         core.log_error(e, "open database")
