@@ -3,8 +3,8 @@
 80mm thermal roll: page width fixed at 80mm, height grows with content.
 No new libraries, no network.
 """
-from PySide6.QtCore import QMarginsF, QSizeF
-from PySide6.QtGui import QPageLayout, QPageSize, QTextDocument
+from PySide6.QtCore import QMarginsF, QRectF, QSizeF
+from PySide6.QtGui import QPageLayout, QPageSize, QPainter, QTextDocument
 from PySide6.QtPrintSupport import QPrintPreviewDialog, QPrinter, QPrinterInfo
 
 from . import core
@@ -44,7 +44,7 @@ def _make_printer(printer_name="", paper="80"):
             QPageLayout.Portrait, QMarginsF(3, 3, 3, 3),
             QPageLayout.Millimeter)
     printer.setPageLayout(layout)
-    printer.setFullPage(True)
+    printer.setFullPage(False)
     return printer
 
 
@@ -54,12 +54,52 @@ def _fit_document(doc, printer):
     Without this QTextDocument lays out at its default (wide) width and
     the 80mm roll clips names and shoves numbers off the paper -- the
     A4 page looked fine only because the default is close to A4.
+    Height is left unbounded: we render one page ourselves (see _render),
+    so there is no pagination and no page number under the invoice.
     """
     rect = printer.pageRect(QPrinter.Point)
-    doc.setPageSize(QSizeF(rect.width(), rect.height()))
     doc.setTextWidth(rect.width())
     doc.setDocumentMargin(0)
+    doc.setPageSize(QSizeF(rect.width(), 100000))
     return doc
+
+
+def _render(doc, printer):
+    """Draw the whole document on ONE page, no footer/page number.
+
+    QTextDocument printing paginates (and a stray page number / extra
+    blank page showed under the invoice). Drawing directly keeps the
+    receipt a single page; if content is taller than the page (long A4
+    invoice) it scales down to fit instead of spilling to page 2.
+    """
+    rect = printer.pageRect(QPrinter.Point)
+    doc.setTextWidth(rect.width())
+    doc.setDocumentMargin(0)
+    height = doc.size().height()
+    painter = QPainter(printer)
+    try:
+        # Document units are points; painter units are device pixels.
+        scale = printer.resolution() / 72.0
+        painter.scale(scale, scale)
+        if height > rect.height():
+            fit = rect.height() / height
+            painter.scale(fit, fit)
+        doc.drawContents(painter, QRectF(0, 0, rect.width(), height))
+    finally:
+        painter.end()
+
+
+def _shrink_roll_to_content(doc, printer):
+    """80mm: set page height to the receipt height (no blank tail page)."""
+    height_pt = doc.size().height()
+    height_mm = height_pt * 25.4 / 72.0 + 6  # top+bottom margins
+    height_mm = max(40.0, min(ROLL_HEIGHT_MM, height_mm))
+    layout = QPageLayout(
+        QPageSize(QSizeF(ROLL_WIDTH_MM, height_mm), QPageSize.Millimeter),
+        QPageLayout.Portrait, QMarginsF(3, 3, 3, 3),
+        QPageLayout.Millimeter)
+    printer.setPageLayout(layout)
+    return _fit_document(doc, printer)
 
 
 def _document(data, paper="80", printer=None):
@@ -78,7 +118,7 @@ def print_html(conn, html, audit_action="document_printed", details=""):
     """Print any 80mm HTML document (repayment receipt, statement)."""
     name = core.get_setting(conn, "printer_name", "")
     printer = _make_printer(name)
-    _html_document(html, printer).print_(printer)
+    _render(_html_document(html, printer), printer)
     core.audit(conn, "print", audit_action, details)
     return name or default_printer_name()
 
@@ -87,7 +127,7 @@ def preview_html(parent, conn, html, title):
     printer = _make_printer(core.get_setting(conn, "printer_name", ""))
     dialog = QPrintPreviewDialog(printer, parent)
     dialog.setWindowTitle(title)
-    dialog.paintRequested.connect(lambda p: _html_document(html, p).print_(p))
+    dialog.paintRequested.connect(lambda p: _render(_html_document(html, p), p))
     dialog.exec()
 
 
@@ -95,7 +135,7 @@ def save_html_pdf(conn, html, path, audit_action="document_pdf"):
     printer = _make_printer()
     printer.setOutputFormat(QPrinter.PdfFormat)
     printer.setOutputFileName(path)
-    _html_document(html, printer).print_(printer)
+    _render(_html_document(html, printer), printer)
     core.audit(conn, "print", audit_action, path)
     return path
 
@@ -107,7 +147,7 @@ def preview_receipt(parent, conn, sale_id):
     printer = _make_printer(core.get_setting(conn, "printer_name", ""), paper)
     dialog = QPrintPreviewDialog(printer, parent)
     dialog.setWindowTitle(f"معاينة فاتورة {sale_id}")
-    dialog.paintRequested.connect(lambda p: _document(data, paper, p).print_(p))
+    dialog.paintRequested.connect(lambda p: _render(_document(data, paper, p), p))
     dialog.exec()
     core.audit(conn, "print", "receipt_preview", f"#{sale_id}")
 
@@ -120,7 +160,10 @@ def print_receipt(conn, sale_id, printer_name=None):
         name = core.get_setting(conn, "printer_name", "")
     paper = receipt_paper(conn)
     printer = _make_printer(name, paper)
-    _document(data, paper, printer).print_(printer)
+    doc = _document(data, paper, printer)
+    if paper == "80":
+        doc = _shrink_roll_to_content(doc, printer)
+    _render(doc, printer)
     core.audit(conn, "print", "receipt_printed",
                f"#{sale_id} -> {name or 'default'}")
     return name or default_printer_name()
@@ -133,6 +176,9 @@ def save_receipt_pdf(conn, sale_id, path):
     printer = _make_printer(paper=paper)
     printer.setOutputFormat(QPrinter.PdfFormat)
     printer.setOutputFileName(path)
-    _document(data, paper, printer).print_(printer)
+    doc = _document(data, paper, printer)
+    if paper == "80":
+        doc = _shrink_roll_to_content(doc, printer)
+    _render(doc, printer)
     core.audit(conn, "print", "receipt_pdf", f"#{sale_id} -> {path}")
     return path

@@ -209,8 +209,12 @@ def test_split_payment_change_and_remaining():
     assert total == 700
     d = core.receipt_data(conn, sid)
     assert d["paid"] == 800 and d["change"] == 100 and d["remaining"] == 0
+    # Receipt shows tendered (what customer handed over), change separate;
+    # applied (revenue) still caps at total.
     assert [(x["method"], x["amount"]) for x in d["payments"]] == \
-        [("كاش", 400), ("كارت", 300)]  # applied amounts cap at total
+        [("كاش", 400), ("كارت", 400)]
+    assert [(x["method"], x["applied"]) for x in d["payments"]] == \
+        [("كاش", 400), ("كارت", 300)]
     assert "دفع كارت" in core.receipt_text(d)
     by = {x["payment"]: x["t"] for x in core.reports(conn)["by_payment"]}
     assert by["كارت"] >= 300
@@ -346,7 +350,8 @@ def test_migration_v3_to_v4_backfills_payments():
     assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     d = core.receipt_data(conn, 1)
     assert d["subtotal"] == 40 and d["discount_amount"] == 0
-    assert d["payments"] == [{"method": "كاش", "amount": 40}]  # change capped
+    # Tendered 50 shown on receipt; applied revenue capped at total 40.
+    assert d["payments"] == [{"method": "كاش", "amount": 50, "applied": 40}]
     assert d["change"] == 10 and d["status"] == core.SALE_ACTIVE
     assert core.reports(conn)["total"] == 40
     assert any(b.startswith("before-migration")
@@ -676,7 +681,7 @@ def test_migration_v5_to_v6_adds_expiry_keeps_data():
     conn.execute("PRAGMA user_version=5")
     conn.commit(); conn.close()
     conn = core.init_db(path, seed=False)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     assert len(core.list_products(conn)) > 0
     assert core.list_products(conn)[0]["expiry_date"] is None
 
@@ -696,8 +701,14 @@ def test_receipt_80mm_long_names_and_big_numbers():
     assert "148,146" in html          # 12 x 12,345.5 line total
     assert "51,854" in html           # change 200,000 - 148,146
     assert "9.5pt" in html            # 80mm body font, not the old 11pt
-    for width in ("42%", "12%", "21%", "25%"):
-        assert width in html          # columns add up to 100%
+    # Qt ignores % widths: fixed pt columns summing to printable 200pt,
+    # name on its own full-width row so it does not break over 3 lines.
+    assert "%" not in html.split("</style>")[0]
+    for width in ("width:200pt", "width:44pt", "width:68pt", "width:88pt",
+                  "width:118pt", "width:82pt"):
+        assert width in html
+    assert "colspan='3'" in html
+    assert "عدد" in html and "إجمالي" in html  # detail-row labels, no header clip
     text = core.receipt_text(data)
     assert "148,146" in text and "51,854" in text
 
@@ -722,3 +733,76 @@ def test_make_assets_generates_missing_binaries():
         reserved, kind, count = struct.unpack("<HHH", fh.read(6))
     assert (reserved, kind) == (0, 1) and count == 7
     assert mod.ensure_assets(root) == []  # existing files kept
+
+
+def test_receipt_shows_tendered_not_applied_wallet():
+    # Youssef's case: invoice 810, customer pays 1000 by wallet.
+    # Receipt must say دفع محفظة 1,000 (in his hand), الباقي 190 separate,
+    # not دفع محفظة 810 (amount deducted from invoice).
+    conn = fresh()
+    pid = core.add_product(conn, "منتج تجربة دفع", "عام", "-", "-",
+                           "810001", 500, 810, 10)
+    sid, total = core.make_sale(conn, [(pid, 1)], "محفظة", paid=1000)
+    assert total == 810
+    d = core.receipt_data(conn, sid)
+    assert d["payments"][0]["amount"] == 1000
+    assert d["payments"][0]["applied"] == 810
+    assert d["paid"] == 1000 and d["change"] == 190
+    for out in (core.receipt_text(d), core.receipt_html(d, "80"),
+                core.receipt_html(d, "A4")):
+        assert "دفع محفظة" in out and "1,000" in out and "190" in out
+    # Split tender where second method is entirely change still shows.
+    sid2, _ = core.make_sale(conn, [(pid, 1)], "كاش",
+                             payments=[("كاش", 810), ("محفظة", 200)])
+    d2 = core.receipt_data(conn, sid2)
+    assert [(x["method"], x["amount"]) for x in d2["payments"]] == \
+        [("كاش", 810), ("محفظة", 200)]
+    assert d2["change"] == 200
+    applied = conn.execute(
+        "SELECT SUM(amount) FROM sale_payments WHERE method='محفظة'"
+        " AND sale_id IN (?,?)", (sid, sid2)).fetchone()[0]
+    assert applied == 810  # revenue applied only, change excluded
+
+
+def test_a4_meta_fixed_columns_no_overlap():
+    conn = fresh()
+    pid = core.list_products(conn)[0]["id"]
+    sid, _ = core.make_sale(conn, [(pid, 1)], "كاش")
+    html = core.receipt_html(core.receipt_data(conn, sid), "A4")
+    assert "width:500pt" in html
+    assert html.count("width:250pt") >= 2  # meta two fixed columns
+    for width in ("width:232pt", "width:58pt", "width:98pt",
+                  "width:112pt", "width:332pt", "width:168pt"):
+        assert width in html
+    assert "%" not in html.split("</style>")[0]
+    assert "فاتورة رقم" in html and "التاريخ" in html
+    assert "العميل" in html and "الكاشير" in html
+
+
+def test_migration_v6_to_v7_tendered_backfill_old_receipt():
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "data", "sistmawy.db")
+    os.makedirs(os.path.dirname(path))
+    conn = core.init_db(path, seed=True)
+    pid = core.find_by_barcode(conn, "1001")["id"]  # price 350
+    sid, total = core.make_sale(conn, [(pid, 1)], "محفظة", paid=500)
+    # Simulate pre-v7 database: no tendered column, applied-only row.
+    conn.execute("ALTER TABLE sale_payments DROP COLUMN tendered")
+    conn.execute("PRAGMA user_version=6")
+    conn.commit(); conn.close()
+    conn = core.init_db(path, seed=False)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    d = core.receipt_data(conn, sid)
+    # Old receipt still shows 500 tendered / 150 change, not 350.
+    assert d["payments"][0]["amount"] == 500 and d["change"] == 150
+
+
+def test_printing_single_page_no_page_number():
+    # PySide6 is not available here; guard the source so pagination
+    # (and its stray page number / blank page) cannot come back.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "app", "printing.py"),
+               encoding="utf-8").read()
+    assert ".print_(" not in src
+    assert "drawContents" in src and "_render" in src
+    assert "_shrink_roll_to_content" in src

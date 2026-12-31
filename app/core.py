@@ -18,7 +18,7 @@ CREDIT_METHOD = "آجل"  # remaining balance -> customer debt, not cash receive
 ALL_PAYMENT_METHODS = PAYMENT_METHODS + [CREDIT_METHOD]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SALE_ACTIVE = "مكتملة"
 SALE_CANCELLED = "ملغاة"
 
@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS sale_items(
  returned_qty INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sale_payments(
  id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id),
- method TEXT, amount REAL);
+ method TEXT, amount REAL, tendered REAL);
 CREATE TABLE IF NOT EXISTS returns(
  id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id), day TEXT,
  total REAL, profit REAL, username TEXT, reason TEXT);
@@ -239,6 +239,13 @@ def _migrate(conn, db_path):
         conn.execute("ALTER TABLE products ADD COLUMN expiry_date TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_products_expiry"
                  " ON products(expiry_date)")
+    # v7: tendered = what the customer actually handed over per method.
+    # amount stays the part applied to the invoice (revenue/debt/reports);
+    # tendered - amount is change, shown on the receipt as paid + change.
+    if "tendered" not in _columns(conn, "sale_payments"):
+        conn.execute("ALTER TABLE sale_payments ADD COLUMN tendered REAL")
+    conn.execute("UPDATE sale_payments SET tendered=amount"
+                 " WHERE tendered IS NULL")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -350,8 +357,8 @@ def _seed(conn):
             "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost)"
             " VALUES(?,?,?,?,?,?)",
             (cur.lastrowid, pid, p["name"], qty, p["price"], p["cost"]))
-        conn.execute("INSERT INTO sale_payments(sale_id,method,amount) VALUES(?,?,?)",
-                     (cur.lastrowid, pay, total))
+        conn.execute("INSERT INTO sale_payments(sale_id,method,amount,tendered)"
+                     " VALUES(?,?,?,?)", (cur.lastrowid, pay, total, total))
 
 
 MAX_FAILED = 5
@@ -559,7 +566,8 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
     """items: [(product_id, qty)]. Deducts stock. Returns (sale_id, total).
 
     payments: optional [(method, amount)] split tender; paid becomes its sum.
-    Payment rows store the amount applied to the invoice (excess = change).
+    Payment rows store amount = part applied to the invoice (revenue) and
+    tendered = what the customer actually handed over (excess = change).
     """
     subtotal = profit = 0.0
     lines = []
@@ -645,10 +653,11 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
         if method == CREDIT_METHOD:
             continue
         applied = round(min(amount, remaining), 2)
-        if applied > 0 or total == 0:
+        if amount > 0 or total == 0:
             conn.execute(
-                "INSERT INTO sale_payments(sale_id,method,amount) VALUES(?,?,?)",
-                (sale_id, method, applied))
+                "INSERT INTO sale_payments(sale_id,method,amount,tendered)"
+                " VALUES(?,?,?,?)",
+                (sale_id, method, applied, round(amount, 2)))
         remaining = round(remaining - applied, 2)
     conn.commit()
     audit(conn, cashier, "sale",
@@ -1134,11 +1143,23 @@ def receipt_data(conn, sale_id):
     total = sale["total"] or 0
     paid = sale["paid"] if sale["paid"] is not None else total
     payments = [dict(r) for r in conn.execute(
-        "SELECT method, amount FROM sale_payments WHERE sale_id=? ORDER BY id",
-        (sale_id,))]
-    payments = [p for p in payments if p["amount"]]
+        "SELECT method, amount, tendered FROM sale_payments"
+        " WHERE sale_id=? ORDER BY id", (sale_id,))]
+    # Receipt shows what the customer actually handed over per method
+    # (tendered), not the part applied to the invoice; change is separate.
+    payments = [{"method": p["method"],
+                 "amount": p["tendered"] if p["tendered"] is not None
+                 else p["amount"],
+                 "applied": p["amount"]}
+                for p in payments if p["amount"] or p["tendered"]]
     if not payments and paid:
-        payments = [{"method": sale["payment"], "amount": min(paid, total)}]
+        payments = [{"method": sale["payment"], "amount": paid,
+                     "applied": min(paid, total)}]
+    # Old sales (pre-v7) only stored applied amounts: the excess tendered
+    # was capped off the last method, so put the change back on it.
+    excess = round(paid - sum(p["amount"] for p in payments), 2)
+    if excess > 0 and payments:
+        payments[-1]["amount"] = round(payments[-1]["amount"] + excess, 2)
     if total - paid > 0:
         payments.append({"method": CREDIT_METHOD,
                          "amount": round(total - paid, 2)})
@@ -1216,21 +1237,50 @@ def _num(v):
 def receipt_html(data, paper="80"):
     """RTL HTML for an 80mm thermal roll or a full A4 invoice page.
 
-    80mm rules (printable width ~72mm after margins): small font, fixed
-    column widths that add up to 100%, long names wrap to a second line
-    instead of being cut, and every number is bidi-isolated LTR with
-    tabular alignment so totals line up under each other.
+    Qt rich text ignores percentage column widths, so every column here
+    has a fixed width in points that sums to the printable width
+    (80mm roll with 3mm margins = ~200pt; A4 with 15mm margins = 510pt).
+    On 80mm each item gets a full-width name row (wraps once at most for
+    normal names) plus a detail row, instead of squeezing the name into
+    a narrow column where it broke over 3 lines and the header clipped.
+    Every number is bidi-isolated LTR so totals line up.
     """
     import html as _html
     e = _html.escape
     cur = e(data["currency"])
     a4 = paper == "A4"
-    rows = "".join(
-        f"<tr><td class='name'>{e(i['name'])}</td>"
-        f"<td class='qty'>{_num(i['qty'])}</td>"
-        f"<td class='price'>{_num(i['price'])}</td>"
-        f"<td class='line'>{_num(i['line_total'])}</td></tr>"
-        for i in data["items"])
+    if a4:
+        rows = "".join(
+            f"<tr><td class='name'>{e(i['name'])}</td>"
+            f"<td class='qty'>{_num(i['qty'])}</td>"
+            f"<td class='price'>{_num(i['price'])}</td>"
+            f"<td class='line'>{_num(i['line_total'])}</td></tr>"
+            for i in data["items"])
+        items_table = (
+            "<table class='items'>"
+            "<tr class='head'><td class='name'>الصنف</td>"
+            "<td class='qty'>الكمية</td><td class='price'>السعر</td>"
+            "<td class='line'>الإجمالي</td></tr>" + rows + "</table>")
+        meta = (
+            "<table class='meta'>"
+            f"<tr><td class='meta-r'>فاتورة رقم: <b>{_num(data['sale_id'])}</b></td>"
+            f"<td class='meta-l'>التاريخ: {_num(data['day'])}</td></tr>"
+            f"<tr><td class='meta-r'>العميل: {e(str(data['customer']))}</td>"
+            f"<td class='meta-l'>الكاشير: {e(str(data['cashier']))}</td></tr>"
+            "</table>")
+    else:
+        rows = "".join(
+            f"<tr><td class='name' colspan='3'>{e(i['name'])}</td></tr>"
+            f"<tr class='detail'><td class='qty'>عدد {_num(i['qty'])}</td>"
+            f"<td class='price'>سعر {_num(i['price'])}</td>"
+            f"<td class='line'>إجمالي {_num(i['line_total'])}</td></tr>"
+            for i in data["items"])
+        items_table = "<table class='items'>" + rows + "</table>"
+        meta = (
+            f"<div>فاتورة رقم: <b>{_num(data['sale_id'])}</b>"
+            f" &nbsp; التاريخ: {_num(data['day'])}</div>"
+            f"<div>العميل: {e(str(data['customer']))}"
+            f" &nbsp; الكاشير: {e(str(data['cashier']))}</div>")
 
     def money_row(label, value, bold=False, minus=False):
         sign = "-" if minus else ""
@@ -1244,6 +1294,7 @@ def receipt_html(data, paper="80"):
         totals += money_row("الخصم", data["discount_amount"], minus=True)
     totals += money_row("الإجمالي", data["total"], bold=True)
     for pay in data.get("payments", []):
+        # amount = tendered (what the customer handed over); change below.
         totals += money_row(f"دفع {e(str(pay['method']))}", pay["amount"])
     totals += money_row("المدفوع", data["paid"])
     if data["change"] > 0:
@@ -1265,34 +1316,37 @@ def receipt_html(data, paper="80"):
     shop_pt = 24 if a4 else 15
     total_pt = 18 if a4 else 12
     pad = "8px 4px" if a4 else "2px 1px"
+    # Fixed point widths (Qt ignores % widths). Sums = printable width.
+    if a4:
+        table_w, name_w, qty_w, price_w, line_w = 500, 232, 58, 98, 112
+        label_w, value_w, meta_w = 332, 168, 250
+    else:
+        table_w, name_w, qty_w, price_w, line_w = 200, 200, 44, 68, 88
+        label_w, value_w, meta_w = 118, 82, 100
     return f"""<html dir="rtl"><head><meta charset="utf-8"><style>
 body {{ font-family:'Cairo','Segoe UI',sans-serif; font-size:{body_pt}pt; color:#000; margin:0; }}
 .center {{ text-align:center; }} .shop {{ font-size:{shop_pt}pt; font-weight:bold; }}
 hr {{ border:none; border-top:1px dashed #000; margin:4px 0; }}
-table {{ width:100%; border-collapse:collapse; table-layout:fixed; }}
+table {{ width:{table_w}pt; border-collapse:collapse; table-layout:fixed; }}
 td {{ padding:{pad}; vertical-align:top; overflow-wrap:break-word; }}
-.num {{ direction:ltr; unicode-bidi:isolate; }}
-td.name {{ width:42%; text-align:right; }}
-td.qty {{ width:12%; text-align:center; }}
-td.price {{ width:21%; text-align:left; }}
-td.line {{ width:25%; text-align:left; font-weight:bold; }}
-table.totals td.label {{ width:58%; text-align:right; }}
-table.totals td.value {{ width:42%; text-align:left; }}
+.num {{ direction:ltr; unicode-bidi:isolate; white-space:nowrap; }}
+tr.head td {{ font-weight:bold; white-space:nowrap; }}
+td.name {{ {'width:%dpt; ' % name_w if a4 else ''}text-align:right; font-weight:bold; }}
+td.qty {{ width:{qty_w}pt; text-align:center; white-space:nowrap; }}
+td.price {{ width:{price_w}pt; text-align:left; white-space:nowrap; }}
+td.line {{ width:{line_w}pt; text-align:left; font-weight:bold; white-space:nowrap; }}
+tr.detail td {{ padding-bottom:5px; font-size:9pt; }}
+table.totals td.label {{ width:{label_w}pt; text-align:right; }}
+table.totals td.value {{ width:{value_w}pt; text-align:left; white-space:nowrap; }}
 tr.total td {{ font-size:{total_pt}pt; font-weight:bold; }}
-.meta td {{ padding:1px 0; }}
+table.meta td {{ padding:2px 0; }}
+table.meta td.meta-r {{ width:{meta_w}pt; text-align:right; }}
+table.meta td.meta-l {{ width:{meta_w}pt; text-align:left; }}
 </style></head><body>
 <div class="center shop">{e(data['shop_name'])}</div>
 <div class="center">{contact}</div><hr>
-<table class="meta">
-<tr><td>فاتورة رقم: <b>{_num(data['sale_id'])}</b></td>
-<td style="text-align:left;">التاريخ: {_num(data['day'])}</td></tr>
-<tr><td>الكاشير: {e(str(data['cashier']))}</td>
-<td style="text-align:left;">العميل: {e(str(data['customer']))}</td></tr>
-</table><hr>
-<table>
-<tr><td class='name'><b>الصنف</b></td><td class='qty'><b>كمية</b></td>
-<td class='price'><b>سعر</b></td><td class='line'><b>إجمالي</b></td></tr>
-{rows}</table><hr>
+{meta}<hr>
+{items_table}<hr>
 {cancelled_row}
 <table class="totals">{totals}</table><hr>
 <div class="center">{e(data['thanks'])}</div>
