@@ -1,0 +1,77 @@
+"""Receipt printing via PySide6 QtPrintSupport (already installed with the app).
+
+80mm thermal roll: page width fixed at 80mm, height grows with content.
+No new libraries, no network.
+"""
+from PySide6.QtCore import QMarginsF, QSizeF
+from PySide6.QtGui import QPageLayout, QPageSize, QTextDocument
+from PySide6.QtPrintSupport import QPrintPreviewDialog, QPrinter, QPrinterInfo
+
+from . import core
+
+ROLL_WIDTH_MM = core.RECEIPT_WIDTH_MM
+# Long roll segment; thermal printers cut at content end / feed setting.
+ROLL_HEIGHT_MM = 297
+
+
+def available_printers():
+    """Names of printers Windows knows about (empty if none installed)."""
+    return [p.printerName() for p in QPrinterInfo.availablePrinters()]
+
+
+def default_printer_name():
+    info = QPrinterInfo.defaultPrinter()
+    return info.printerName() if not info.isNull() else ""
+
+
+def _make_printer(printer_name=""):
+    printer = QPrinter(QPrinter.HighResolution)
+    if printer_name:
+        printer.setPrinterName(printer_name)
+    layout = QPageLayout(
+        QPageSize(QSizeF(ROLL_WIDTH_MM, ROLL_HEIGHT_MM), QPageSize.Millimeter),
+        QPageLayout.Portrait, QMarginsF(3, 3, 3, 3), QPageLayout.Millimeter)
+    printer.setPageLayout(layout)
+    printer.setFullPage(True)
+    return printer
+
+
+def _document(data):
+    doc = QTextDocument()
+    doc.setHtml(core.receipt_html(data))
+    return doc
+
+
+def preview_receipt(parent, conn, sale_id):
+    """Print preview dialog; user can print from inside it."""
+    data = core.receipt_data(conn, sale_id)
+    printer = _make_printer(core.get_setting(conn, "printer_name", ""))
+    dialog = QPrintPreviewDialog(printer, parent)
+    dialog.setWindowTitle(f"معاينة فاتورة {sale_id}")
+    dialog.paintRequested.connect(lambda p: _document(data).print_(p))
+    dialog.exec()
+    core.audit(conn, "print", "receipt_preview", f"#{sale_id}")
+
+
+def print_receipt(conn, sale_id, printer_name=None):
+    """Send the receipt straight to the chosen/default printer."""
+    data = core.receipt_data(conn, sale_id)
+    name = printer_name
+    if name is None:
+        name = core.get_setting(conn, "printer_name", "")
+    printer = _make_printer(name)
+    _document(data).print_(printer)
+    core.audit(conn, "print", "receipt_printed",
+               f"#{sale_id} -> {name or 'default'}")
+    return name or default_printer_name()
+
+
+def save_receipt_pdf(conn, sale_id, path):
+    """Save the receipt as an 80mm-wide PDF."""
+    data = core.receipt_data(conn, sale_id)
+    printer = _make_printer()
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    printer.setOutputFileName(path)
+    _document(data).print_(printer)
+    core.audit(conn, "print", "receipt_pdf", f"#{sale_id} -> {path}")
+    return path

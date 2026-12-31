@@ -14,7 +14,7 @@ LOG_PATH = os.path.join(BASE_DIR, "logs", "sistmawy.log")
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
 ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _logger = None
 
@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS suppliers(
  archived INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sales(
  id INTEGER PRIMARY KEY, day TEXT, customer_id INTEGER, payment TEXT,
- total REAL, profit REAL, cashier TEXT);
+ total REAL, profit REAL, cashier TEXT, paid REAL);
 CREATE TABLE IF NOT EXISTS sale_items(
  id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id),
  product_id INTEGER, name TEXT, qty INTEGER, price REAL, cost REAL);
@@ -162,6 +162,10 @@ def _migrate(conn, db_path):
         conn.execute(
             "INSERT INTO settings(key,value) VALUES('setup_complete','1')"
             " ON CONFLICT(key) DO NOTHING")
+    # v3: amount paid on each sale, for receipt change calculation.
+    if "paid" not in _columns(conn, "sales"):
+        conn.execute("ALTER TABLE sales ADD COLUMN paid REAL")
+        conn.execute("UPDATE sales SET paid=total WHERE paid IS NULL")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -262,8 +266,8 @@ def _seed(conn):
         day = (today - timedelta(days=days_ago)).isoformat()
         total, profit = p["price"] * qty, (p["price"] - p["cost"]) * qty
         cur = conn.execute(
-            "INSERT INTO sales(day,customer_id,payment,total,profit,cashier)"
-            " VALUES(?,1,?,?,?,'admin')", (day, pay, total, profit))
+            "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid)"
+            " VALUES(?,1,?,?,?,'admin',?)", (day, pay, total, profit, total))
         conn.execute(
             "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost)"
             " VALUES(?,?,?,?,?,?)",
@@ -371,7 +375,7 @@ def low_stock(conn):
         " AND qty<=min_qty ORDER BY qty")]
 
 
-def make_sale(conn, items, payment, customer_id=1, cashier="admin"):
+def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None):
     """items: [(product_id, qty)]. Deducts stock. Returns (sale_id, total)."""
     total = profit = 0.0
     lines = []
@@ -384,9 +388,14 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin"):
         total += p["price"] * qty
         profit += (p["price"] - p["cost"]) * qty
         lines.append((p, qty))
+    if paid is None:
+        paid = total
+    if paid < 0:
+        raise ValueError("المبلغ المدفوع لا يمكن أن يكون سالبًا")
     cur = conn.execute(
-        "INSERT INTO sales(day,customer_id,payment,total,profit,cashier) VALUES(?,?,?,?,?,?)",
-        (date.today().isoformat(), customer_id, payment, total, profit, cashier))
+        "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (date.today().isoformat(), customer_id, payment, total, profit, cashier, paid))
     sale_id = cur.lastrowid
     for p, qty in lines:
         conn.execute(
@@ -492,3 +501,110 @@ def backup(db_path=DB_PATH):
     dest = os.path.join(folder, f"sistmawy-{date.today().isoformat()}.db")
     shutil.copyfile(db_path, dest)
     return dest
+
+
+# ---------- Receipts (80mm thermal) ----------
+RECEIPT_WIDTH_MM = 80
+DEFAULT_THANKS = "شكرًا لزيارتكم، نورتونا"
+
+
+def receipt_data(conn, sale_id):
+    """Everything a receipt needs, from the database + shop settings."""
+    sale = conn.execute(
+        "SELECT s.*, c.name customer FROM sales s LEFT JOIN customers c"
+        " ON c.id=s.customer_id WHERE s.id=?", (sale_id,)).fetchone()
+    if sale is None:
+        raise ValueError("الفاتورة غير موجودة")
+    items = [dict(r) for r in conn.execute(
+        "SELECT name, qty, price, qty*price AS line_total FROM sale_items"
+        " WHERE sale_id=? ORDER BY id", (sale_id,))]
+    total = sale["total"] or 0
+    paid = sale["paid"] if sale["paid"] is not None else total
+    return {
+        "shop_name": get_setting(conn, "shop_name", "محلي") or "محلي",
+        "shop_phone": get_setting(conn, "shop_phone", ""),
+        "shop_address": get_setting(conn, "shop_address", ""),
+        "currency": get_setting(conn, "currency", "ج.م") or "ج.م",
+        "thanks": get_setting(conn, "receipt_thanks", DEFAULT_THANKS) or DEFAULT_THANKS,
+        "sale_id": sale["id"], "day": sale["day"],
+        "cashier": sale["cashier"] or "-", "customer": sale["customer"] or "عميل نقدي",
+        "payment": sale["payment"], "items": items,
+        "items_total": sum(i["line_total"] for i in items),
+        "total": total, "paid": paid, "change": max(0.0, paid - total),
+        "remaining": max(0.0, total - paid),
+    }
+
+
+def _fmt(v):
+    return f"{v:,.2f}".rstrip("0").rstrip(".")
+
+
+def receipt_text(data):
+    """Plain-text 80mm receipt (also used for tests and fallback printing)."""
+    cur = data["currency"]
+    lines = [data["shop_name"]]
+    if data["shop_address"]:
+        lines.append(data["shop_address"])
+    if data["shop_phone"]:
+        lines.append(f"تليفون: {data['shop_phone']}")
+    lines += ["-" * 32,
+              f"فاتورة رقم: {data['sale_id']}",
+              f"التاريخ: {data['day']}",
+              f"الكاشير: {data['cashier']}",
+              f"العميل: {data['customer']}",
+              "-" * 32]
+    for i in data["items"]:
+        lines.append(f"{i['name']}")
+        lines.append(f"  {i['qty']} × {_fmt(i['price'])} = {_fmt(i['line_total'])} {cur}")
+    lines += ["-" * 32,
+              f"الإجمالي: {_fmt(data['total'])} {cur}",
+              f"طريقة الدفع: {data['payment']}",
+              f"المدفوع: {_fmt(data['paid'])} {cur}"]
+    if data["change"] > 0:
+        lines.append(f"الباقي: {_fmt(data['change'])} {cur}")
+    if data["remaining"] > 0:
+        lines.append(f"المتبقي: {_fmt(data['remaining'])} {cur}")
+    lines += ["-" * 32, data["thanks"], "SISTMAWY"]
+    return "\n".join(lines)
+
+
+def receipt_html(data):
+    """RTL HTML sized for an 80mm thermal roll, printed via QTextDocument."""
+    import html as _html
+    e = _html.escape
+    cur = e(data["currency"])
+    rows = "".join(
+        f"<tr><td>{e(i['name'])}</td><td align='center'>{i['qty']}</td>"
+        f"<td align='center'>{_fmt(i['price'])}</td>"
+        f"<td align='left'>{_fmt(i['line_total'])}</td></tr>"
+        for i in data["items"])
+    extra = ""
+    if data["change"] > 0:
+        extra += f"<div>الباقي: <b>{_fmt(data['change'])} {cur}</b></div>"
+    if data["remaining"] > 0:
+        extra += f"<div>المتبقي: <b>{_fmt(data['remaining'])} {cur}</b></div>"
+    contact = ""
+    if data["shop_address"]:
+        contact += f"<div>{e(data['shop_address'])}</div>"
+    if data["shop_phone"]:
+        contact += f"<div>تليفون: {e(data['shop_phone'])}</div>"
+    return f"""<html dir="rtl"><head><meta charset="utf-8"><style>
+body {{ font-family:'Cairo','Segoe UI'; font-size:11pt; color:#000; }}
+.center {{ text-align:center; }} .shop {{ font-size:16pt; font-weight:bold; }}
+hr {{ border:none; border-top:1px dashed #000; }}
+table {{ width:100%; border-collapse:collapse; }}
+td {{ padding:2px 0; }} .total {{ font-size:13pt; font-weight:bold; }}
+</style></head><body>
+<div class="center shop">{e(data['shop_name'])}</div>
+<div class="center">{contact}</div><hr>
+<div>فاتورة رقم: <b>{data['sale_id']}</b></div>
+<div>التاريخ: {e(str(data['day']))} &nbsp; الكاشير: {e(str(data['cashier']))}</div>
+<div>العميل: {e(str(data['customer']))}</div><hr>
+<table><tr><td><b>الصنف</b></td><td align='center'><b>كمية</b></td>
+<td align='center'><b>سعر</b></td><td align='left'><b>إجمالي</b></td></tr>{rows}</table><hr>
+<div class="total">الإجمالي: {_fmt(data['total'])} {cur}</div>
+<div>طريقة الدفع: {e(str(data['payment']))}</div>
+<div>المدفوع: {_fmt(data['paid'])} {cur}</div>{extra}<hr>
+<div class="center">{e(data['thanks'])}</div>
+<div class="center" style="font-size:8pt;">SISTMAWY</div>
+</body></html>"""

@@ -120,3 +120,47 @@ def test_friendly_errors():
         assert "باركود" in core.friendly_error(e)
     assert "غير متوقع" in core.friendly_error(RuntimeError("boom"))
     assert core.friendly_error(ValueError("رسالة واضحة")) == "رسالة واضحة"
+
+def test_receipt_data_change_and_remaining():
+    conn = fresh()
+    core.set_setting(conn, "shop_name", "محل النور")
+    core.set_setting(conn, "shop_phone", "01001234567")
+    p = core.list_products(conn)[0]
+    sid, total = core.make_sale(conn, [(p["id"], 2)], "كاش", paid=p["price"] * 2 + 100)
+    d = core.receipt_data(conn, sid)
+    assert d["shop_name"] == "محل النور" and d["shop_phone"] == "01001234567"
+    assert d["total"] == p["price"] * 2
+    assert d["change"] == 100 and d["remaining"] == 0
+    assert d["items_total"] == d["total"]
+    text = core.receipt_text(d)
+    assert "محل النور" in text and "الباقي" in text and "شكرًا" in text
+    html = core.receipt_html(d)
+    assert 'dir="rtl"' in html and p["name"] in html
+    # Underpaid: remaining shown, no change.
+    sid2, total2 = core.make_sale(conn, [(p["id"], 1)], "كاش", paid=10)
+    d2 = core.receipt_data(conn, sid2)
+    assert d2["remaining"] == total2 - 10 and d2["change"] == 0
+    assert "المتبقي" in core.receipt_text(d2)
+    # Default paid = total exactly.
+    sid3, total3 = core.make_sale(conn, [(p["id"], 1)], "كارت")
+    d3 = core.receipt_data(conn, sid3)
+    assert d3["paid"] == total3 and d3["change"] == 0 and d3["remaining"] == 0
+
+
+def test_receipt_unknown_sale_and_reprint_data():
+    conn = fresh()
+    try:
+        core.receipt_data(conn, 999999)
+        raise AssertionError("unknown sale must raise")
+    except ValueError:
+        pass
+    # Reprint: an old demo sale from seed data renders too.
+    old_id = core.reports(conn)["sales"][-1]["id"]
+    d = core.receipt_data(conn, old_id)
+    assert d["items"] and d["paid"] == d["total"]
+
+def test_migration_v2_to_v3_paid_backfilled():
+    conn = fresh()
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    rows = conn.execute("SELECT total, paid FROM sales").fetchall()
+    assert rows and all(r["paid"] == r["total"] for r in rows)

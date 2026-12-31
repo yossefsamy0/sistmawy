@@ -6,11 +6,12 @@ import sys
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout,
                                QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMessageBox,
-                               QPushButton, QSpinBox, QStackedWidget,
+                               QFileDialog, QPushButton, QSpinBox, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
 from . import core
+from . import printing
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON = os.path.join(BASE, "SISTMAWY.ico")
@@ -316,12 +317,16 @@ class MainWindow(QMainWindow):
             self.pos_customer.addItem(c["name"], c["id"])
         self.pos_payment = QComboBox()
         self.pos_payment.addItems(core.PAYMENT_METHODS)
+        self.pos_paid = QLineEdit(placeholderText="المدفوع (سيبه فاضي = الإجمالي بالظبط)")
+        self.pos_change = QLabel("الباقي: 0")
+        self.pos_paid.textChanged.connect(self.refresh_cart)
         clear = QPushButton("إفراغ الفاتورة")
         clear.clicked.connect(lambda: (self.cart.clear(), self.refresh_cart()))
         pay = QPushButton("إتمام البيع", objectName="primary")
         pay.clicked.connect(self.pos_checkout)
         for x in (self.cart_list, self.cart_total, QLabel("العميل"), self.pos_customer,
-                  QLabel("طريقة الدفع"), self.pos_payment, clear, pay):
+                  QLabel("طريقة الدفع"), self.pos_payment, QLabel("المدفوع"),
+                  self.pos_paid, self.pos_change, clear, pay):
             right.addWidget(x)
         body.addLayout(left, 3)
         body.addLayout(right, 2)
@@ -353,23 +358,66 @@ class MainWindow(QMainWindow):
             total += p["price"] * qty
             self.cart_list.addItem(f"{p['name']} × {qty} = {money(p['price'] * qty)}")
         self.cart_total.setText(f"الإجمالي: {money(total)}")
+        self.cart_value = total
+        try:
+            paid = float(self.pos_paid.text()) if self.pos_paid.text().strip() else total
+        except ValueError:
+            paid = total
+        change = paid - total
+        self.pos_change.setText(
+            f"الباقي: {money(change)}" if change >= 0
+            else f"المتبقي على العميل: {money(-change)}")
 
     def pos_checkout(self):
         if not self.cart:
             QMessageBox.information(self, "الفاتورة", "الفاتورة فاضية")
             return
         try:
+            paid = None
+            if self.pos_paid.text().strip():
+                paid = float(self.pos_paid.text())
             sale_id, total = core.make_sale(
                 self.conn, list(self.cart.items()), self.pos_payment.currentText(),
-                self.pos_customer.currentData(), self.user["username"])
+                self.pos_customer.currentData(), self.user["username"], paid=paid)
         except ValueError as e:
             QMessageBox.warning(self, "خطأ", str(e))
             return
         self.cart.clear()
+        self.pos_paid.clear()
         self.refresh_cart()
         self.refresh_pos_products()
-        QMessageBox.information(self, "تم البيع",
-                                f"فاتورة رقم {sale_id} بإجمالي {money(total)}")
+        answer = QMessageBox.question(
+            self, "تم البيع",
+            f"فاتورة رقم {sale_id} بإجمالي {money(total)}\nتطبع الفاتورة دلوقتي؟")
+        if answer == QMessageBox.Yes:
+            self.print_sale(sale_id)
+
+    def print_sale(self, sale_id):
+        try:
+            printing.print_receipt(self.conn, sale_id)
+        except Exception as e:
+            core.log_error(e, "print receipt")
+            QMessageBox.warning(self, "الطباعة", core.friendly_error(e) +
+                                "\nاتأكد إن الطابعة متوصلة ومختارة من الإعدادات.")
+
+    def preview_sale(self, sale_id):
+        try:
+            printing.preview_receipt(self, self.conn, sale_id)
+        except Exception as e:
+            core.log_error(e, "preview receipt")
+            QMessageBox.warning(self, "المعاينة", core.friendly_error(e))
+
+    def pdf_sale(self, sale_id):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "حفظ الفاتورة PDF", f"فاتورة-{sale_id}.pdf", "PDF (*.pdf)")
+        if not path:
+            return
+        try:
+            printing.save_receipt_pdf(self.conn, sale_id, path)
+            QMessageBox.information(self, "تم", f"اتحفظت الفاتورة في:\n{path}")
+        except Exception as e:
+            core.log_error(e, "receipt pdf")
+            QMessageBox.warning(self, "حفظ PDF", core.friendly_error(e))
 
     # ---------- Products ----------
     def page_products(self):
@@ -581,8 +629,25 @@ class MainWindow(QMainWindow):
         t3 = make_table(["رقم", "اليوم", "العميل", "الدفع", "الإجمالي", "الربح"])
         fill_table(t3, [[s["id"], s["day"], s["customer"] or "-", s["payment"],
                          money(s["total"]), money(s["profit"])] for s in r["sales"]])
+        self.sales_table = t3
+        self.sales_rows = r["sales"]
         lay.addWidget(t3)
+        btns = QHBoxLayout()
+        for label, fn in [("إعادة طباعة الفاتورة المحددة", self.print_sale),
+                          ("معاينة قبل الطباعة", self.preview_sale),
+                          ("حفظ PDF", self.pdf_sale)]:
+            b = QPushButton(label)
+            b.clicked.connect(lambda _, f=fn: self._selected_sale(f))
+            btns.addWidget(b)
+        lay.addLayout(btns)
         return w
+
+    def _selected_sale(self, fn):
+        row = self.sales_table.currentRow()
+        if row < 0 or row >= len(self.sales_rows):
+            QMessageBox.information(self, "سجل الفواتير", "اختار فاتورة الأول")
+            return
+        fn(self.sales_rows[row]["id"])
 
     # ---------- Settings ----------
     def page_settings(self):
@@ -590,6 +655,25 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         self.shop_name = QLineEdit(core.get_setting(self.conn, "shop_name", "محلي"))
         form.addRow("اسم المحل", self.shop_name)
+        self.shop_phone = QLineEdit(core.get_setting(self.conn, "shop_phone", ""))
+        form.addRow("تليفون المحل (بيظهر في الفاتورة)", self.shop_phone)
+        self.shop_address = QLineEdit(core.get_setting(self.conn, "shop_address", ""))
+        form.addRow("عنوان المحل (بيظهر في الفاتورة)", self.shop_address)
+        self.receipt_thanks = QLineEdit(
+            core.get_setting(self.conn, "receipt_thanks", core.DEFAULT_THANKS))
+        form.addRow("رسالة الشكر في الفاتورة", self.receipt_thanks)
+        self.printer_combo = QComboBox()
+        self.printer_combo.addItem("الطابعة الافتراضية لويندوز", "")
+        try:
+            for name in printing.available_printers():
+                self.printer_combo.addItem(name, name)
+        except Exception:
+            pass
+        saved = core.get_setting(self.conn, "printer_name", "")
+        idx = self.printer_combo.findData(saved)
+        if idx >= 0:
+            self.printer_combo.setCurrentIndex(idx)
+        form.addRow("طابعة الفواتير (80مم)", self.printer_combo)
         self.theme_ink = QLineEdit(core.get_setting(self.conn, "theme_ink", INK))
         self.theme_accent = QLineEdit(core.get_setting(self.conn, "theme_accent", LIME))
         self.theme_bg = QLineEdit(core.get_setting(self.conn, "theme_bg", BG))
@@ -629,6 +713,11 @@ class MainWindow(QMainWindow):
 
     def save_settings(self):
         core.set_setting(self.conn, "shop_name", self.shop_name.text())
+        core.set_setting(self.conn, "shop_phone", self.shop_phone.text().strip())
+        core.set_setting(self.conn, "shop_address", self.shop_address.text().strip())
+        core.set_setting(self.conn, "receipt_thanks", self.receipt_thanks.text().strip())
+        core.set_setting(self.conn, "printer_name",
+                         self.printer_combo.currentData() or "")
         core.set_setting(self.conn, "theme_ink", self.theme_ink.text().strip())
         core.set_setting(self.conn, "theme_accent", self.theme_accent.text().strip())
         core.set_setting(self.conn, "theme_bg", self.theme_bg.text().strip())
