@@ -791,7 +791,7 @@ def test_migration_v6_to_v7_tendered_backfill_old_receipt():
     conn.execute("PRAGMA user_version=6")
     conn.commit(); conn.close()
     conn = core.init_db(path, seed=False)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     d = core.receipt_data(conn, sid)
     # Old receipt still shows 500 tendered / 150 change, not 350.
     assert d["payments"][0]["amount"] == 500 and d["change"] == 150
@@ -931,7 +931,177 @@ def test_migration_v7_to_v8_users_and_closing():
     conn.commit()
     conn.close()
     conn = core.init_db(db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == core.SCHEMA_VERSION
     assert core.list_users(conn) and core.list_closings(conn) == []
+    assert any("before-migration" in f
+               for f in os.listdir(os.path.join(folder, "backups")))
+
+
+def test_supplier_credit_payment_return_statement():
+    conn = fresh()
+    pid = core.find_by_barcode(conn, "1001")["id"]
+    stock0 = core.find_by_barcode(conn, "1001")["qty"]
+    purchase_id, total = core.make_purchase(
+        conn, [(pid, 10, 150)], 1, paid=500, username="admin")
+    assert total == 1500
+    assert core.supplier_balance(conn, 1) == 1000  # آجل على المورد
+    assert core.find_by_barcode(conn, "1001")["qty"] == stock0 + 10
+    debts = core.list_supplier_debts(conn)
+    assert debts[0]["id"] == 1 and debts[0]["balance"] == 1000
+    _pay, remaining = core.record_supplier_payment(conn, 1, 400, "كاش")
+    assert remaining == 600
+    try:
+        core.record_supplier_payment(conn, 1, 99999)
+        assert False, "overpayment must fail"
+    except ValueError:
+        pass
+    item = core.purchase_items_of(conn, purchase_id)[0]
+    _rid, ret_total = core.return_to_supplier(
+        conn, purchase_id, [(item["id"], 2)], "admin", "مدير", "عيب")
+    assert ret_total == 300
+    assert core.supplier_balance(conn, 1) == 300
+    assert core.find_by_barcode(conn, "1001")["qty"] == stock0 + 8
+    stmt = core.supplier_statement(conn, 1)
+    assert stmt["balance"] == 300
+    assert [e["kind"] for e in stmt["entries"]] == [
+        "شراء", "سداد", "سداد", "مرتجع"]
+    # cash paid to supplier leaves the drawer in day closing
+    summary = core.day_summary(conn, opening_cash=0)
+    assert summary["cash_supplier_paid"] == 900
+    # cashier cannot return to supplier
+    try:
+        core.return_to_supplier(conn, purchase_id, None, "cashier", "كاشير")
+        assert False
+    except ValueError:
+        pass
+
+
+def _test_license_key(conn, plan="pro", days=365, machine="test-machine"):
+    """Mint a key with a throwaway keypair and point the app at it."""
+    import base64, hashlib, json
+    from app import license as lic
+    seed = b"\x01" * 32
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+    pub = lic._encode_point(lic._scalarmult(lic._B, a))
+    lic.PUBLIC_KEY_HEX = pub.hex()
+    from datetime import date, timedelta
+    payload = {"v": 1, "plan": plan, "device": lic.device_code(machine),
+               "shop": "محل اختبار", "issued": date.today().isoformat(),
+               "expires": (date.today() + timedelta(days=days)).isoformat()
+               if days else None}
+    raw = json.dumps(payload, ensure_ascii=False,
+                     separators=(",", ":")).encode()
+    r = int.from_bytes(hashlib.sha512(h[32:] + raw).digest(),
+                       "little") % lic._L
+    R = lic._encode_point(lic._scalarmult(lic._B, r))
+    k = int.from_bytes(hashlib.sha512(R + pub + raw).digest(), "little")
+    sig = R + ((r + k * a) % lic._L).to_bytes(32, "little")
+    b32 = lambda b: base64.b32encode(b).decode().rstrip("=")
+    return f"SIST1.{b32(raw)}.{b32(sig)}", lic
+
+
+def test_license_trial_activation_and_plan_gating():
+    conn = fresh()
+    from app import license as lic
+    status = lic.license_status(conn, machine_id="test-machine")
+    assert status["state"] == "trial" and status["days_left"] == 14
+    key, lic = _test_license_key(conn, plan="basic")
+    status = lic.activate(conn, key, machine_id="test-machine")
+    assert status["state"] == "active" and status["plan"] == "basic"
+    assert not lic.feature_allowed(status, "supplier_debts")
+    assert lic.feature_allowed(status, "pos")
+    # key for another device is refused
+    other, _ = _test_license_key(conn, machine="other-machine")
+    try:
+        lic.activate(conn, other, machine_id="test-machine")
+        assert False
+    except ValueError:
+        pass
+    # tampered key is refused
+    try:
+        lic.parse_key(key[:-2] + "AA")
+        assert False
+    except ValueError:
+        pass
+    # expired trial blocks selling, data untouched
+    conn2 = fresh()
+    core.set_setting(conn2, "trial_start", "2020-01-01")
+    assert lic.license_status(conn2)["state"] == "expired"
+    pid = core.list_products(conn2)[0]["id"]
+    try:
+        core.make_sale(conn2, [(pid, 1)], "كاش")
+        assert False
+    except ValueError as e:
+        assert "تجريبية" in str(e) or "فعّل" in str(e)
+
+
+def test_units_fractional_wholesale_item_discount_tax():
+    conn = fresh()
+    pid = core.add_product(conn, "جبنة قريش", "ألبان", "", "", "9001",
+                           90, 140, 12.5, unit="كيلو",
+                           wholesale_price=120)
+    core.set_setting(conn, "tax_rate", "14")
+    core.set_setting(conn, "tax_registration", "123-456-789")
+    _sid, total = core.make_sale(conn, [(pid, 1.5, 10)], "كاش")
+    # 1.5*140=210, item discount 21, net 189, tax 26.46
+    assert total == 215.46
+    product = [p for p in core.list_products(conn) if p["id"] == pid][0]
+    assert product["qty"] == 11.0 and product["unit"] == "كيلو"
+    data = core.receipt_data(conn, _sid)
+    text = core.receipt_text(data)
+    assert "1.5 كيلو" in text and "ضريبة القيمة المضافة 14%" in text
+    assert "123-456-789" in text and "خصم صنف" in text
+    _sid2, total2 = core.make_sale(conn, [(pid, 2)], "كاش",
+                                   price_mode="wholesale",
+                                   tax_rate_value=0)
+    assert total2 == 240
+    # return of a fractional taxed line refunds proportionally
+    item = core.sale_items_of(conn, _sid)[0]
+    _rid, refund = core.return_sale(conn, _sid, [(item["id"], 0.5)])
+    assert refund == round(215.46 / 3, 2)
+    assert core.reports(conn)["tax_total"] == 26.46
+
+
+def test_export_xlsx_csv_and_labels_and_update():
+    conn = fresh()
+    folder = tempfile.mkdtemp()
+    for kind in ("sales", "products", "customer_debts", "supplier_debts"):
+        path = os.path.join(folder, kind + ".xlsx")
+        count = core.export_data(conn, kind, path)
+        assert os.path.getsize(path) > 0 and count >= 0
+    rows, errors = core.parse_product_import(
+        os.path.join(folder, "products.xlsx"))
+    assert rows and not errors  # exported products re-import cleanly
+    csv_path = os.path.join(folder, "sales.csv")
+    assert core.export_data(conn, "sales", csv_path) > 0
+    product = core.find_by_barcode(conn, "1001")
+    html = core.label_html(conn, product, copies=3)
+    assert html.count("1001") >= 3 and "تيشيرت" in html
+    try:
+        core.barcode_bars("باركود عربي")
+        assert False
+    except ValueError:
+        pass
+    result = core.check_update(
+        conn, opener=lambda url: {"tag_name": "exe-build-99",
+                                   "html_url": "https://example.test"})
+    assert result["available"] and result["tag"] == "exe-build-99"
+
+
+def test_migration_v8_to_v9_supplier_backfill():
+    folder = tempfile.mkdtemp()
+    os.makedirs(os.path.join(folder, "data"))
+    db = os.path.join(folder, "data", "old.db")
+    conn = core.init_db(db)
+    pid = core.find_by_barcode(conn, "1001")["id"]
+    core.make_purchase(conn, [(pid, 5, 100)], 1)  # paid in full
+    conn.execute("PRAGMA user_version=8")
+    conn.commit()
+    conn.close()
+    conn = core.init_db(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+    # old purchase backfilled as paid: no phantom supplier debt
+    assert core.supplier_balance(conn, 1) == 0
     assert any("before-migration" in f
                for f in os.listdir(os.path.join(folder, "backups")))

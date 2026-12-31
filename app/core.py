@@ -16,9 +16,11 @@ LOG_PATH = paths.log_path()
 PAYMENT_METHODS = ["كاش", "كارت", "محفظة", "تحويل"]
 CREDIT_METHOD = "آجل"  # remaining balance -> customer debt, not cash received
 ALL_PAYMENT_METHODS = PAYMENT_METHODS + [CREDIT_METHOD]
-ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "عام"]
+ACTIVITIES = ["ملابس", "قطع غيار", "ورشة", "أحذية", "بقالة", "قماش", "عام"]
+UNITS = ["قطعة", "كيلو", "جرام", "متر", "لتر", "علبة", "طقم", "كرتونة"]
+FRACTIONAL_UNITS = {"كيلو", "جرام", "متر", "لتر"}
 CURRENCIES = ["ج.م", "ر.س", "د.إ", "د.ك", "$", "€"]
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SALE_ACTIVE = "مكتملة"
 SALE_CANCELLED = "ملغاة"
 
@@ -85,8 +87,9 @@ CREATE TABLE IF NOT EXISTS users(
  active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS products(
  id INTEGER PRIMARY KEY, name TEXT, category TEXT, size TEXT, color TEXT,
- barcode TEXT UNIQUE, cost REAL, price REAL, qty INTEGER, min_qty INTEGER DEFAULT 5,
- archived INTEGER DEFAULT 0, expiry_date TEXT);
+ barcode TEXT UNIQUE, cost REAL, price REAL, qty REAL, min_qty REAL DEFAULT 5,
+ archived INTEGER DEFAULT 0, expiry_date TEXT, unit TEXT DEFAULT 'قطعة',
+ wholesale_price REAL);
 CREATE TABLE IF NOT EXISTS customers(
  id INTEGER PRIMARY KEY, name TEXT, phone TEXT, notes TEXT,
  archived INTEGER DEFAULT 0, credit_limit REAL,
@@ -98,12 +101,14 @@ CREATE TABLE IF NOT EXISTS sales(
  id INTEGER PRIMARY KEY, day TEXT, customer_id INTEGER, payment TEXT,
  total REAL, profit REAL, cashier TEXT, paid REAL,
  subtotal REAL, discount_type TEXT DEFAULT '', discount_value REAL DEFAULT 0,
- discount_amount REAL DEFAULT 0, status TEXT DEFAULT 'مكتملة',
+ discount_amount REAL DEFAULT 0, tax_rate REAL DEFAULT 0,
+ tax_amount REAL DEFAULT 0, status TEXT DEFAULT 'مكتملة',
  cancelled_by TEXT, cancelled_at TEXT, cancel_reason TEXT);
 CREATE TABLE IF NOT EXISTS sale_items(
  id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id),
- product_id INTEGER, name TEXT, qty INTEGER, price REAL, cost REAL,
- returned_qty INTEGER DEFAULT 0);
+ product_id INTEGER, name TEXT, qty REAL, price REAL, cost REAL,
+ returned_qty REAL DEFAULT 0, unit TEXT DEFAULT 'قطعة',
+ discount_amount REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sale_payments(
  id INTEGER PRIMARY KEY, sale_id INTEGER REFERENCES sales(id),
  method TEXT, amount REAL, tendered REAL);
@@ -115,10 +120,23 @@ CREATE TABLE IF NOT EXISTS return_items(
  sale_item_id INTEGER, product_id INTEGER, name TEXT, qty INTEGER,
  price REAL, cost REAL);
 CREATE TABLE IF NOT EXISTS purchases(
- id INTEGER PRIMARY KEY, day TEXT, supplier_id INTEGER, total REAL);
+ id INTEGER PRIMARY KEY, day TEXT, supplier_id INTEGER, total REAL,
+ paid REAL, payment TEXT, username TEXT);
 CREATE TABLE IF NOT EXISTS purchase_items(
  id INTEGER PRIMARY KEY, purchase_id INTEGER REFERENCES purchases(id),
- product_id INTEGER, name TEXT, qty INTEGER, cost REAL);
+ product_id INTEGER, name TEXT, qty REAL, cost REAL,
+ returned_qty REAL DEFAULT 0, unit TEXT DEFAULT 'قطعة');
+CREATE TABLE IF NOT EXISTS supplier_payments(
+ id INTEGER PRIMARY KEY, supplier_id INTEGER REFERENCES suppliers(id),
+ purchase_id INTEGER, day TEXT, amount REAL, method TEXT, note TEXT,
+ username TEXT);
+CREATE TABLE IF NOT EXISTS supplier_returns(
+ id INTEGER PRIMARY KEY, purchase_id INTEGER REFERENCES purchases(id),
+ supplier_id INTEGER, day TEXT, total REAL, username TEXT, reason TEXT);
+CREATE TABLE IF NOT EXISTS supplier_return_items(
+ id INTEGER PRIMARY KEY, return_id INTEGER REFERENCES supplier_returns(id),
+ purchase_item_id INTEGER, product_id INTEGER, name TEXT, qty REAL,
+ cost REAL);
 CREATE TABLE IF NOT EXISTS debt_payments(
  id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id),
  day TEXT, amount REAL, method TEXT, note TEXT, username TEXT);
@@ -129,7 +147,8 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS day_closings(
  id INTEGER PRIMARY KEY, day TEXT UNIQUE, opening_cash REAL DEFAULT 0,
  cash_sales REAL DEFAULT 0, cash_debt_collected REAL DEFAULT 0,
- cash_returns REAL DEFAULT 0, expected_cash REAL DEFAULT 0,
+ cash_returns REAL DEFAULT 0, cash_supplier_paid REAL DEFAULT 0,
+ expected_cash REAL DEFAULT 0,
  counted_cash REAL, difference REAL, username TEXT, note TEXT,
  created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS audit_log(
@@ -259,6 +278,56 @@ def _migrate(conn, db_path):
     conn.execute("UPDATE users SET active=COALESCE(active,1)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_day_closings_day"
                  " ON day_closings(day)")
+    # v9: supplier credit, units/fractional qty, wholesale, tax, item discount.
+    prod_cols = _columns(conn, "products")
+    if "unit" not in prod_cols:
+        conn.execute("ALTER TABLE products ADD COLUMN unit TEXT DEFAULT 'قطعة'")
+    if "wholesale_price" not in prod_cols:
+        conn.execute("ALTER TABLE products ADD COLUMN wholesale_price REAL")
+    conn.execute("UPDATE products SET unit='قطعة' WHERE unit IS NULL OR unit=''")
+    sales_cols = _columns(conn, "sales")
+    for col in ("tax_rate", "tax_amount"):
+        if col not in sales_cols:
+            conn.execute(f"ALTER TABLE sales ADD COLUMN {col} REAL DEFAULT 0")
+    si_cols = _columns(conn, "sale_items")
+    if "unit" not in si_cols:
+        conn.execute("ALTER TABLE sale_items ADD COLUMN unit TEXT DEFAULT 'قطعة'")
+    if "discount_amount" not in si_cols:
+        conn.execute("ALTER TABLE sale_items ADD COLUMN"
+                     " discount_amount REAL DEFAULT 0")
+    purch_cols = _columns(conn, "purchases")
+    for col, ddl in [("paid", "REAL"), ("payment", "TEXT"), ("username", "TEXT")]:
+        if col not in purch_cols:
+            conn.execute(f"ALTER TABLE purchases ADD COLUMN {col} {ddl}")
+    pi_cols = _columns(conn, "purchase_items")
+    if "returned_qty" not in pi_cols:
+        conn.execute("ALTER TABLE purchase_items ADD COLUMN"
+                     " returned_qty REAL DEFAULT 0")
+    if "unit" not in pi_cols:
+        conn.execute("ALTER TABLE purchase_items ADD COLUMN"
+                     " unit TEXT DEFAULT 'قطعة'")
+    if "cash_supplier_paid" not in _columns(conn, "day_closings"):
+        conn.execute("ALTER TABLE day_closings ADD COLUMN"
+                     " cash_supplier_paid REAL DEFAULT 0")
+    # Old purchases were cash-paid in full (no credit existed): backfill
+    # one supplier payment each so old supplier balances start at zero.
+    conn.execute("UPDATE purchases SET paid=total WHERE paid IS NULL")
+    conn.execute(
+        "INSERT INTO supplier_payments(supplier_id,purchase_id,day,amount,"
+        "method,note,username) SELECT supplier_id,id,day,total,'كاش',"
+        "'شراء قديم قبل الآجل','' FROM purchases"
+        " WHERE supplier_id IS NOT NULL AND NOT EXISTS"
+        " (SELECT 1 FROM supplier_payments sp WHERE sp.purchase_id=purchases.id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_supplier_payments_supplier"
+                 " ON supplier_payments(supplier_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_purchases_supplier"
+                 " ON purchases(supplier_id)")
+    # Existing installs get a fresh trial window from the upgrade, never
+    # an instant lockout.
+    if conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] > 0:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES('trial_start',?)"
+            " ON CONFLICT(key) DO NOTHING", (date.today().isoformat(),))
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     conn.commit()
     return SCHEMA_VERSION
@@ -425,11 +494,12 @@ def change_password(conn, username, old_password, new_password):
 ROLES = ["مدير", "كاشير", "مخزن"]
 PERMISSIONS = {
     "مدير": {"dashboard", "pos", "products", "inventory", "parties",
-             "debts", "purchases", "reports", "settings", "discount",
-             "returns", "cancel_sale", "closing", "users"},
+             "debts", "supplier_debts", "purchases", "reports", "settings",
+             "discount", "returns", "cancel_sale", "closing", "users"},
     "كاشير": {"dashboard", "pos", "products", "inventory", "discount",
               "debts", "closing"},
-    "مخزن": {"dashboard", "products", "inventory", "purchases"},
+    "مخزن": {"dashboard", "products", "inventory", "purchases",
+             "supplier_debts"},
 }
 
 
@@ -471,39 +541,64 @@ def _validate_price_cost(cost, price):
     return cost, price
 
 
+def _validate_qty_unit(qty, unit):
+    if unit not in UNITS:
+        raise ValueError("اختار وحدة قياس صحيحة: " + "، ".join(UNITS))
+    try:
+        qty = float(qty)
+    except (TypeError, ValueError):
+        raise ValueError("الكمية لازم تكون رقم")
+    if qty < 0:
+        raise ValueError("الكمية لا يمكن أن تكون سالبة")
+    return qty
+
+
+def _validate_wholesale(wholesale_price):
+    if wholesale_price is None or wholesale_price == "":
+        return None
+    wholesale_price = float(wholesale_price)
+    if wholesale_price <= 0:
+        raise ValueError("سعر الجملة لازم يكون أكبر من صفر أو يفضل فاضي")
+    return wholesale_price
+
+
 def add_product(conn, name, category, size, color, barcode, cost, price, qty,
-                min_qty=5, expiry_date=None):
+                min_qty=5, expiry_date=None, unit="قطعة",
+                wholesale_price=None):
     if not (name or "").strip():
         raise ValueError("اكتب اسم المنتج")
     cost, price = _validate_price_cost(cost, price)
-    if qty is None or int(qty) < 0:
-        raise ValueError("الكمية لا يمكن أن تكون سالبة")
+    qty = _validate_qty_unit(qty, unit)
     cur = conn.execute(
         "INSERT INTO products(name,category,size,color,barcode,cost,price,qty,"
-        "min_qty,expiry_date) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "min_qty,expiry_date,unit,wholesale_price)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (name, category, size, color, barcode or None, cost, price, qty,
-         min_qty, _clean_expiry(expiry_date)))
+         float(min_qty), _clean_expiry(expiry_date), unit,
+         _validate_wholesale(wholesale_price)))
     conn.commit()
     return cur.lastrowid
 
 
 def update_product(conn, product_id, name, category, size, color, barcode,
-                   cost, price, qty, min_qty=5, expiry_date=None):
+                   cost, price, qty, min_qty=5, expiry_date=None,
+                   unit="قطعة", wholesale_price=None):
     """Edit every field of a saved product (price/size mistakes included)."""
     if not (name or "").strip():
         raise ValueError("اكتب اسم المنتج")
     cost, price = _validate_price_cost(cost, price)
-    if qty is None or int(qty) < 0:
-        raise ValueError("الكمية لا يمكن أن تكون سالبة")
+    qty = _validate_qty_unit(qty, unit)
     row = conn.execute("SELECT id FROM products WHERE id=?",
                        (product_id,)).fetchone()
     if row is None:
         raise ValueError("المنتج غير موجود")
     conn.execute(
         "UPDATE products SET name=?,category=?,size=?,color=?,barcode=?,"
-        "cost=?,price=?,qty=?,min_qty=?,expiry_date=? WHERE id=?",
+        "cost=?,price=?,qty=?,min_qty=?,expiry_date=?,unit=?,"
+        "wholesale_price=? WHERE id=?",
         (name.strip(), category, size, color, barcode or None, cost, price,
-         int(qty), min_qty, _clean_expiry(expiry_date), product_id))
+         qty, float(min_qty), _clean_expiry(expiry_date), unit,
+         _validate_wholesale(wholesale_price), product_id))
     conn.commit()
     return product_id
 
@@ -617,40 +712,76 @@ def calc_discount(conn, subtotal, discount_type, discount_value, role="مدير"
     return round(amount, 2)
 
 
+def tax_rate(conn):
+    """Optional VAT % from settings (0 = no tax line). This is a plain
+    tax line on the receipt, NOT official e-invoicing integration."""
+    return max(0.0, _setting_float(conn, "tax_rate", 0))
+
+
 def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
               discount_type="", discount_value=0, payments=None, role="مدير",
-              allow_over_credit_limit=False):
-    """items: [(product_id, qty)]. Deducts stock. Returns (sale_id, total).
+              allow_over_credit_limit=False, price_mode="retail",
+              tax_rate_value=None):
+    """items: [(product_id, qty)] or [(product_id, qty, item_discount_%)].
 
-    payments: optional [(method, amount)] split tender; paid becomes its sum.
-    Payment rows store amount = part applied to the invoice (revenue) and
-    tendered = what the customer actually handed over (excess = change).
+    qty may be fractional for kilo/metre/litre products. price_mode
+    'wholesale' uses wholesale_price. Deducts stock, returns (id, total).
     """
+    from . import license as _license
+    _license.require_active(conn)
+    if price_mode == "wholesale":
+        status = _license.license_status(conn)
+        if not _license.feature_allowed(status, "wholesale"):
+            raise ValueError("سعر الجملة من مميزات الباقة الاحترافية")
     subtotal = profit = 0.0
     lines = []
-    for pid, qty in items:
+    for item in items:
+        pid, qty = item[0], float(item[1])
+        item_disc_pct = float(item[2]) if len(item) > 2 and item[2] else 0.0
         p = conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
         if p is None or p["archived"]:
             raise ValueError("منتج غير موجود أو مؤرشف")
         if qty <= 0:
             raise ValueError("الكمية لازم تكون أكبر من صفر")
-        if p["qty"] < qty:
-            raise ValueError(f"المخزون لا يكفي: {p['name']} المتاح {p['qty']}")
-        if not p["price"] or p["price"] <= 0:
+        if p["qty"] < qty - 1e-9:
+            raise ValueError(
+                f"المخزون لا يكفي: {p['name']} المتاح {_fmt(p['qty'])} "
+                f"{p['unit'] or 'قطعة'}")
+        price = p["price"]
+        if price_mode == "wholesale":
+            if not p["wholesale_price"] or p["wholesale_price"] <= 0:
+                raise ValueError(
+                    f"«{p['name']}» ملوش سعر جملة. ضيفه من صفحة المنتجات "
+                    "أو بيع بالقطاعي.")
+            price = p["wholesale_price"]
+        if not price or price <= 0:
             raise ValueError(
                 f"«{p['name']}» ملوش سعر بيع. عدّل سعره من صفحة المنتجات "
                 "قبل ما تبيعه عشان ما يخرجش ببلاش.")
         if (p["cost"] or 0) < 0:
             raise ValueError(f"تكلفة «{p['name']}» سالبة، عدّلها الأول")
-        subtotal += p["price"] * qty
-        profit += (p["price"] - p["cost"]) * qty
-        lines.append((p, qty))
+        if item_disc_pct < 0 or item_disc_pct > 100:
+            raise ValueError("خصم الصنف لازم يكون نسبة بين 0 و100")
+        gross = price * qty
+        item_discount = round(gross * item_disc_pct / 100.0, 2)
+        if item_discount:
+            # Item discount counts toward the same discount limits.
+            calc_discount(conn, gross, "percent", item_disc_pct, role)
+        subtotal += gross - item_discount
+        profit += gross - item_discount - p["cost"] * qty
+        lines.append((p, qty, price, item_discount))
     if not lines:
         raise ValueError("الفاتورة فاضية")
+    subtotal = round(subtotal, 2)
     discount_amount = calc_discount(conn, subtotal, discount_type,
                                     discount_value, role)
-    total = round(subtotal - discount_amount, 2)
-    profit = round(profit - discount_amount, 2)
+    taxable = round(subtotal - discount_amount, 2)
+    rate = tax_rate(conn) if tax_rate_value is None else float(tax_rate_value)
+    if rate < 0 or rate > 100:
+        raise ValueError("نسبة الضريبة لازم تكون بين 0 و100")
+    tax_amount = round(taxable * rate / 100.0, 2)
+    total = round(taxable + tax_amount, 2)
+    profit = round(profit - discount_amount, 2)  # tax is not profit
     if payments:
         tenders = []
         for method, amount in payments:
@@ -699,17 +830,18 @@ def make_sale(conn, items, payment, customer_id=1, cashier="admin", paid=None,
     payment_label = " + ".join(m for m, _ in tenders)
     cur = conn.execute(
         "INSERT INTO sales(day,customer_id,payment,total,profit,cashier,paid,"
-        "subtotal,discount_type,discount_value,discount_amount,status)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "subtotal,discount_type,discount_value,discount_amount,tax_rate,"
+        "tax_amount,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (date.today().isoformat(), customer_id, payment_label, total, profit,
          cashier, paid, subtotal, discount_type or "", discount_value or 0,
-         discount_amount, SALE_ACTIVE))
+         discount_amount, rate, tax_amount, SALE_ACTIVE))
     sale_id = cur.lastrowid
-    for p, qty in lines:
+    for p, qty, price, item_discount in lines:
         conn.execute(
-            "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost)"
-            " VALUES(?,?,?,?,?,?)",
-            (sale_id, p["id"], p["name"], qty, p["price"], p["cost"]))
+            "INSERT INTO sale_items(sale_id,product_id,name,qty,price,cost,"
+            "unit,discount_amount) VALUES(?,?,?,?,?,?,?,?)",
+            (sale_id, p["id"], p["name"], qty, price, p["cost"],
+             p["unit"] or "قطعة", item_discount))
         conn.execute("UPDATE products SET qty=qty-? WHERE id=?", (qty, p["id"]))
     remaining = total
     for method, amount in tenders:
@@ -758,6 +890,8 @@ def return_sale(conn, sale_id, items=None, username="admin", role="مدير",
                  if i["returnable"] > 0]
     if not items:
         raise ValueError("مفيش أصناف قابلة للإرجاع في الفاتورة دي")
+    # Refund share of the line net: invoice discount lowers it, tax
+    # raises it back — total/subtotal captures both in one ratio.
     ratio = (sale["total"] / sale["subtotal"]) if sale["subtotal"] else 1.0
     refund = profit = 0.0
     prepared = []
@@ -765,10 +899,12 @@ def return_sale(conn, sale_id, items=None, username="admin", role="مدير",
         line = lines.get(item_id)
         if line is None:
             raise ValueError("صنف مش من الفاتورة دي")
-        if qty <= 0 or qty > line["returnable"]:
+        if qty <= 0 or qty > line["returnable"] + 1e-9:
             raise ValueError(
-                f"كمية مرتجع {line['name']} لازم تكون بين 1 و{line['returnable']}")
-        amount = round(line["price"] * qty * ratio, 2)
+                f"كمية مرتجع {line['name']} لازم تكون أكبر من صفر "
+                f"ولحد {_fmt(line['returnable'])}")
+        line_net = line["price"] * line["qty"] - (line["discount_amount"] or 0)
+        amount = round(line_net * (qty / line["qty"]) * ratio, 2)
         refund += amount
         profit += amount - line["cost"] * qty
         prepared.append((line, qty, amount))
@@ -825,26 +961,285 @@ def cancel_sale(conn, sale_id, username="admin", role="مدير", reason=""):
     return sale_id
 
 
-def make_purchase(conn, items, supplier_id=1):
-    """items: [(product_id, qty, cost)]. Adds stock."""
+def make_purchase(conn, items, supplier_id=1, paid=None, payment="كاش",
+                  username="admin"):
+    """items: [(product_id, qty, cost)]. Adds stock.
+
+    paid=None pays in full; paid < total buys on credit (شراء آجل) and
+    the remainder becomes what the shop owes the supplier.
+    """
+    from . import license as _license
+    _license.require_active(conn)
+    if payment not in PAYMENT_METHODS:
+        raise ValueError(f"طريقة دفع غير معروفة: {payment}")
     total = 0.0
     lines = []
     for pid, qty, cost in items:
+        qty, cost = float(qty), float(cost)
         p = conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
         if p is None:
             raise ValueError("منتج غير موجود")
+        if qty <= 0:
+            raise ValueError("كمية الشراء لازم تكون أكبر من صفر")
+        if cost < 0:
+            raise ValueError("تكلفة الشراء لا يمكن أن تكون سالبة")
         total += cost * qty
         lines.append((p, qty, cost))
-    cur = conn.execute("INSERT INTO purchases(day,supplier_id,total) VALUES(?,?,?)",
-                       (date.today().isoformat(), supplier_id, total))
+    if not lines:
+        raise ValueError("فاتورة الشراء فاضية")
+    total = round(total, 2)
+    if paid is None:
+        paid = total
+    paid = round(float(paid), 2)
+    if paid < 0 or paid > total:
+        raise ValueError("المبلغ المدفوع للمورد لازم يكون بين صفر وإجمالي الشراء")
+    supplier = conn.execute("SELECT * FROM suppliers WHERE id=?",
+                            (supplier_id,)).fetchone()
+    remaining = round(total - paid, 2)
+    if remaining > 0:
+        if supplier is None:
+            raise ValueError("الشراء الآجل لازم يكون من مورد مسجل")
+        if supplier["archived"]:
+            raise ValueError("المورد ده مؤرشف، ما ينفعش تشتري منه آجل")
+        status = _license.license_status(conn)
+        if not _license.feature_allowed(status, "supplier_debts"):
+            raise ValueError("الشراء الآجل من الموردين من مميزات الباقة الاحترافية")
+    day = date.today().isoformat()
+    cur = conn.execute(
+        "INSERT INTO purchases(day,supplier_id,total,paid,payment,username)"
+        " VALUES(?,?,?,?,?,?)",
+        (day, supplier_id, total, paid, payment, username))
     purchase_id = cur.lastrowid
     for p, qty, cost in lines:
         conn.execute(
-            "INSERT INTO purchase_items(purchase_id,product_id,name,qty,cost) VALUES(?,?,?,?,?)",
-            (purchase_id, p["id"], p["name"], qty, cost))
-        conn.execute("UPDATE products SET qty=qty+?, cost=? WHERE id=?", (qty, cost, p["id"]))
+            "INSERT INTO purchase_items(purchase_id,product_id,name,qty,cost,"
+            "unit) VALUES(?,?,?,?,?,?)",
+            (purchase_id, p["id"], p["name"], qty, cost, p["unit"] or "قطعة"))
+        conn.execute("UPDATE products SET qty=qty+?, cost=? WHERE id=?",
+                     (qty, cost, p["id"]))
+    if paid > 0:
+        conn.execute(
+            "INSERT INTO supplier_payments(supplier_id,purchase_id,day,"
+            "amount,method,note,username) VALUES(?,?,?,?,?,?,?)",
+            (supplier_id, purchase_id, day, paid, payment,
+             "دفعة مع الشراء", username))
+        conn.execute(
+            "INSERT INTO treasury_movements(day,kind,amount,method,ref_type,"
+            "ref_id,username,note) VALUES(?,?,?,?,?,?,?,?)",
+            (day, "supplier_payment", -paid, payment, "purchase",
+             purchase_id, username,
+             f"شراء من {supplier['name'] if supplier else 'مورد'}"))
     conn.commit()
+    audit(conn, username, "purchase",
+          f"#{purchase_id} {total:.0f} مدفوع {paid:.0f}"
+          + (f" آجل {remaining:.0f}" if remaining else ""))
     return purchase_id, total
+
+
+# ---------- Supplier credit (ديون الموردين) ----------
+def supplier_balance(conn, supplier_id):
+    """What the shop owes the supplier: purchases - returns - payments."""
+    row = conn.execute(
+        "SELECT COALESCE((SELECT SUM(total) FROM purchases"
+        " WHERE supplier_id=?),0)"
+        " - COALESCE((SELECT SUM(total) FROM supplier_returns"
+        "  WHERE supplier_id=?),0)"
+        " - COALESCE((SELECT SUM(amount) FROM supplier_payments"
+        "  WHERE supplier_id=?),0) AS balance",
+        (supplier_id, supplier_id, supplier_id)).fetchone()
+    return round(row["balance"] or 0.0, 2)
+
+
+def list_supplier_debts(conn, search=""):
+    q = f"%{search}%"
+    rows = conn.execute(
+        "SELECT * FROM suppliers WHERE name LIKE ?"
+        " OR COALESCE(phone,'') LIKE ?", (q, q)).fetchall()
+    today = date.today()
+    out = []
+    for sup in rows:
+        balance = supplier_balance(conn, sup["id"])
+        last = conn.execute(
+            "SELECT MAX(day) d FROM ("
+            " SELECT day FROM purchases WHERE supplier_id=?"
+            " UNION ALL SELECT day FROM supplier_payments WHERE supplier_id=?"
+            " UNION ALL SELECT day FROM supplier_returns WHERE supplier_id=?)",
+            (sup["id"], sup["id"], sup["id"])).fetchone()["d"]
+        oldest = None
+        if balance > 0:
+            credits = conn.execute(
+                "SELECT COALESCE((SELECT SUM(total) FROM supplier_returns"
+                " WHERE supplier_id=?),0)"
+                " + COALESCE((SELECT SUM(amount) FROM supplier_payments"
+                " WHERE supplier_id=?),0) AS c",
+                (sup["id"], sup["id"])).fetchone()["c"]
+            for pur in conn.execute(
+                    "SELECT day,total FROM purchases WHERE supplier_id=?"
+                    " ORDER BY day,id", (sup["id"],)):
+                if credits >= pur["total"]:
+                    credits = round(credits - pur["total"], 2)
+                else:
+                    oldest = pur["day"]
+                    break
+        age = None
+        if oldest:
+            try:
+                age = (today - date.fromisoformat(oldest)).days
+            except ValueError:
+                pass
+        out.append({**dict(sup), "balance": balance,
+                    "last_movement": last, "oldest_unpaid_day": oldest,
+                    "oldest_age_days": age})
+    out.sort(key=lambda d: (-d["balance"], d["name"]))
+    return out
+
+
+def record_supplier_payment(conn, supplier_id, amount, method="كاش",
+                            note="", username="admin"):
+    """Pay the supplier: lowers what we owe, hits treasury + audit."""
+    sup = conn.execute("SELECT * FROM suppliers WHERE id=?",
+                       (supplier_id,)).fetchone()
+    if sup is None:
+        raise ValueError("المورد غير موجود")
+    if method not in PAYMENT_METHODS:
+        raise ValueError(f"طريقة دفع غير معروفة: {method}")
+    if amount is None or float(amount) <= 0:
+        raise ValueError("مبلغ السداد لازم يكون أكبر من صفر")
+    amount = round(float(amount), 2)
+    balance = supplier_balance(conn, supplier_id)
+    if balance <= 0:
+        raise ValueError(f"ما عليكش حاجة لـ{sup['name']}")
+    if amount > balance:
+        raise ValueError(
+            f"مبلغ السداد أكبر من اللي عليك للمورد ({balance:,.0f})")
+    day = date.today().isoformat()
+    cur = conn.execute(
+        "INSERT INTO supplier_payments(supplier_id,purchase_id,day,amount,"
+        "method,note,username) VALUES(?,NULL,?,?,?,?,?)",
+        (supplier_id, day, amount, method, note or "", username))
+    payment_id = cur.lastrowid
+    conn.execute(
+        "INSERT INTO treasury_movements(day,kind,amount,method,ref_type,"
+        "ref_id,username,note) VALUES(?,?,?,?,?,?,?,?)",
+        (day, "supplier_payment", -amount, method, "supplier_payment",
+         payment_id, username,
+         f"سداد لـ{sup['name']}" + (f" — {note}" if note else "")))
+    conn.commit()
+    audit(conn, username, "supplier_payment",
+          f"سداد {amount:.0f} {method} لـ{sup['name']}"
+          f" — المتبقي {balance - amount:.0f}")
+    return payment_id, round(balance - amount, 2)
+
+
+def purchase_items_of(conn, purchase_id):
+    return [dict(r) for r in conn.execute(
+        "SELECT *, qty-COALESCE(returned_qty,0) AS returnable"
+        " FROM purchase_items WHERE purchase_id=? ORDER BY id",
+        (purchase_id,))]
+
+
+def return_to_supplier(conn, purchase_id, items=None, username="admin",
+                       role="مدير", reason=""):
+    """Return goods to the supplier: stock down, debt down. Manager only.
+    items=[(purchase_item_id, qty)]; None = everything returnable."""
+    if role != "مدير":
+        raise ValueError("مرتجع المورد بصلاحية المدير بس")
+    purchase = conn.execute("SELECT * FROM purchases WHERE id=?",
+                            (purchase_id,)).fetchone()
+    if purchase is None:
+        raise ValueError("فاتورة الشراء غير موجودة")
+    lines = {i["id"]: i for i in purchase_items_of(conn, purchase_id)}
+    if items is None:
+        items = [(i["id"], i["returnable"]) for i in lines.values()
+                 if i["returnable"] > 0]
+    if not items:
+        raise ValueError("مفيش أصناف قابلة للإرجاع في فاتورة الشراء دي")
+    total = 0.0
+    prepared = []
+    for item_id, qty in items:
+        qty = float(qty)
+        line = lines.get(item_id)
+        if line is None:
+            raise ValueError("صنف مش من فاتورة الشراء دي")
+        if qty <= 0 or qty > line["returnable"] + 1e-9:
+            raise ValueError(
+                f"كمية مرتجع {line['name']} لازم تكون أكبر من صفر "
+                f"ولحد {_fmt(line['returnable'])}")
+        product = conn.execute("SELECT qty FROM products WHERE id=?",
+                               (line["product_id"],)).fetchone()
+        if product is not None and product["qty"] < qty - 1e-9:
+            raise ValueError(
+                f"المخزون الحالي من {line['name']} "
+                f"({_fmt(product['qty'])}) أقل من كمية المرتجع، "
+                "البضاعة دي اتباعت خلاص")
+        total += line["cost"] * qty
+        prepared.append((line, qty))
+    total = round(total, 2)
+    cur = conn.execute(
+        "INSERT INTO supplier_returns(purchase_id,supplier_id,day,total,"
+        "username,reason) VALUES(?,?,?,?,?,?)",
+        (purchase_id, purchase["supplier_id"], date.today().isoformat(),
+         total, username, reason or ""))
+    return_id = cur.lastrowid
+    for line, qty in prepared:
+        conn.execute(
+            "INSERT INTO supplier_return_items(return_id,purchase_item_id,"
+            "product_id,name,qty,cost) VALUES(?,?,?,?,?,?)",
+            (return_id, line["id"], line["product_id"], line["name"], qty,
+             line["cost"]))
+        conn.execute(
+            "UPDATE purchase_items SET returned_qty="
+            "COALESCE(returned_qty,0)+? WHERE id=?", (qty, line["id"]))
+        if line["product_id"]:
+            conn.execute("UPDATE products SET qty=qty-? WHERE id=?",
+                         (qty, line["product_id"]))
+    conn.commit()
+    audit(conn, username, "supplier_return",
+          f"مرتجع للمورد #{return_id} من شراء #{purchase_id}"
+          f" بقيمة {total:.0f}" + (f" — {reason}" if reason else ""))
+    return return_id, total
+
+
+def supplier_statement(conn, supplier_id):
+    """Ledger from the shop's side: purchases raise what we owe,
+    payments and returns lower it. Balance = still owed."""
+    sup = conn.execute("SELECT * FROM suppliers WHERE id=?",
+                       (supplier_id,)).fetchone()
+    if sup is None:
+        raise ValueError("المورد غير موجود")
+    entries = []
+    for pur in conn.execute(
+            "SELECT * FROM purchases WHERE supplier_id=? ORDER BY day,id",
+            (supplier_id,)):
+        entries.append({"day": pur["day"], "sort": (pur["day"], 0, pur["id"]),
+                        "kind": "شراء", "ref": pur["id"],
+                        "desc": f"شراء رقم {pur['id']}",
+                        "debit": round(pur["total"] or 0, 2), "credit": 0.0})
+    for pay in conn.execute(
+            "SELECT * FROM supplier_payments WHERE supplier_id=?"
+            " ORDER BY day,id", (supplier_id,)):
+        entries.append({"day": pay["day"], "sort": (pay["day"], 1, pay["id"]),
+                        "kind": "سداد", "ref": pay["id"],
+                        "desc": f"سداد {pay['method']}"
+                                + (f" — {pay['note']}" if pay["note"] else ""),
+                        "debit": 0.0, "credit": round(pay["amount"], 2)})
+    for ret in conn.execute(
+            "SELECT * FROM supplier_returns WHERE supplier_id=?"
+            " ORDER BY day,id", (supplier_id,)):
+        entries.append({"day": ret["day"], "sort": (ret["day"], 2, ret["id"]),
+                        "kind": "مرتجع", "ref": ret["purchase_id"],
+                        "desc": f"مرتجع للمورد من شراء {ret['purchase_id']}",
+                        "debit": 0.0, "credit": round(ret["total"] or 0, 2)})
+    entries.sort(key=lambda e: e["sort"])
+    balance = 0.0
+    for e in entries:
+        balance = round(balance + e["debit"] - e["credit"], 2)
+        e["balance"] = balance
+        del e["sort"]
+    return {"supplier": dict(sup), "entries": entries,
+            "balance": supplier_balance(conn, supplier_id),
+            "currency": get_setting(conn, "currency", "ج.م") or "ج.م",
+            "shop_name": get_setting(conn, "shop_name", "محلي") or "محلي"}
 
 
 def add_party(conn, table, name, phone="", notes="", credit_limit=None):
@@ -1113,6 +1508,9 @@ def dashboard(conn):
             "debt_customers": len(owing),
             "old_debts": old_debts(conn),
             "today_debt_collected": collected,
+            "total_supplier_debt": round(sum(
+                d["balance"] for d in list_supplier_debts(conn)
+                if d["balance"] > 0), 2),
             "expiring": expiring_products(conn)}
 
 
@@ -1216,7 +1614,17 @@ def reports(conn, date_from=None, date_to=None):
                                     if d["balance"] > 0), 2),
             "debt_collected": conn.execute(
                 "SELECT COALESCE(SUM(amount),0) t FROM debt_payments"
-                " WHERE 1=1" + dp_rng, dp_args).fetchone()["t"]}
+                " WHERE 1=1" + dp_rng, dp_args).fetchone()["t"],
+            "total_supplier_debt": round(sum(
+                d["balance"] for d in list_supplier_debts(conn)
+                if d["balance"] > 0), 2),
+            "supplier_paid": conn.execute(
+                "SELECT COALESCE(SUM(amount),0) t FROM supplier_payments"
+                " WHERE 1=1" + dp_rng, dp_args).fetchone()["t"],
+            "tax_total": conn.execute(
+                "SELECT COALESCE(SUM(tax_amount),0) t FROM sales"
+                " WHERE COALESCE(status,?)!=?" + s_rng,
+                (SALE_ACTIVE, SALE_CANCELLED, *s_args)).fetchone()["t"]}
 
 
 def get_setting(conn, key, default=""):
@@ -1418,6 +1826,9 @@ def day_summary(conn, day=None, opening_cash=0.0):
     cash_returns = conn.execute(
         "SELECT COALESCE(SUM(total),0) t FROM returns WHERE day=?",
         (day,)).fetchone()["t"]
+    cash_supplier = conn.execute(
+        "SELECT COALESCE(SUM(amount),0) t FROM supplier_payments"
+        " WHERE day=? AND method='كاش'", (day,)).fetchone()["t"]
     sales = conn.execute(
         "SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(profit),0) p,"
         " COUNT(*) c FROM sales WHERE day=? AND COALESCE(status,?)!=?",
@@ -1431,11 +1842,12 @@ def day_summary(conn, day=None, opening_cash=0.0):
         " GROUP BY method ORDER BY t DESC",
         (day, SALE_ACTIVE, SALE_CANCELLED, day))]
     expected = round(float(opening_cash or 0) + cash_sales + cash_debt
-                     - cash_returns, 2)
+                     - cash_returns - cash_supplier, 2)
     return {"day": day, "opening_cash": round(float(opening_cash or 0), 2),
             "cash_sales": round(cash_sales, 2),
             "cash_debt_collected": round(cash_debt, 2),
             "cash_returns": round(cash_returns, 2),
+            "cash_supplier_paid": round(cash_supplier, 2),
             "expected_cash": expected,
             "sales_total": round(sales["t"] - cash_returns, 2),
             "profit": round(sales["p"], 2), "invoice_count": sales["c"],
@@ -1454,19 +1866,22 @@ def close_day(conn, opening_cash, counted_cash, username="admin",
     difference = round(counted - summary["expected_cash"], 2)
     conn.execute(
         "INSERT INTO day_closings(day,opening_cash,cash_sales,"
-        "cash_debt_collected,cash_returns,expected_cash,counted_cash,"
-        "difference,username,note) VALUES(?,?,?,?,?,?,?,?,?,?)"
+        "cash_debt_collected,cash_returns,cash_supplier_paid,expected_cash,"
+        "counted_cash,difference,username,note)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT(day) DO UPDATE SET opening_cash=excluded.opening_cash,"
         " cash_sales=excluded.cash_sales,"
         " cash_debt_collected=excluded.cash_debt_collected,"
         " cash_returns=excluded.cash_returns,"
+        " cash_supplier_paid=excluded.cash_supplier_paid,"
         " expected_cash=excluded.expected_cash,"
         " counted_cash=excluded.counted_cash,"
         " difference=excluded.difference, username=excluded.username,"
         " note=excluded.note, created_at=CURRENT_TIMESTAMP",
         (summary["day"], summary["opening_cash"], summary["cash_sales"],
          summary["cash_debt_collected"], summary["cash_returns"],
-         summary["expected_cash"], counted, difference, username,
+         summary["cash_supplier_paid"], summary["expected_cash"], counted,
+         difference, username,
          note or ""))
     conn.commit()
     audit(conn, username, "day_closed",
@@ -1486,6 +1901,7 @@ def closing_text(result, currency="ج.م"):
              f"مبيعات كاش: {_fmt(result['cash_sales'])} {currency}",
              f"سداد آجل كاش: {_fmt(result['cash_debt_collected'])} {currency}",
              f"مرتجعات: -{_fmt(result['cash_returns'])} {currency}",
+             f"مدفوع للموردين كاش: -{_fmt(result.get('cash_supplier_paid', 0))} {currency}",
              f"المتوقع في الدرج: {_fmt(result['expected_cash'])} {currency}"]
     if result.get("counted_cash") is not None:
         lines += [f"المعدود فعليًا: {_fmt(result['counted_cash'])} {currency}",
@@ -1509,8 +1925,10 @@ def receipt_data(conn, sale_id):
     if sale is None:
         raise ValueError("الفاتورة غير موجودة")
     items = [dict(r) for r in conn.execute(
-        "SELECT name, qty, price, qty*price AS line_total FROM sale_items"
-        " WHERE sale_id=? ORDER BY id", (sale_id,))]
+        "SELECT name, qty, price, COALESCE(unit,'قطعة') AS unit,"
+        " COALESCE(discount_amount,0) AS discount_amount,"
+        " qty*price-COALESCE(discount_amount,0) AS line_total"
+        " FROM sale_items WHERE sale_id=? ORDER BY id", (sale_id,))]
     total = sale["total"] or 0
     paid = sale["paid"] if sale["paid"] is not None else total
     payments = [dict(r) for r in conn.execute(
@@ -1548,6 +1966,9 @@ def receipt_data(conn, sale_id):
         "discount_amount": sale["discount_amount"] or 0,
         "discount_type": sale["discount_type"] or "",
         "discount_value": sale["discount_value"] or 0,
+        "tax_rate": sale["tax_rate"] or 0,
+        "tax_amount": sale["tax_amount"] or 0,
+        "tax_registration": get_setting(conn, "tax_registration", ""),
         "items_total": sum(i["line_total"] for i in items),
         "total": total, "paid": paid, "change": max(0.0, paid - total),
         "remaining": max(0.0, total - paid),
@@ -1577,13 +1998,22 @@ def receipt_text(data):
               "-" * 32]
     for i in data["items"]:
         lines.append(f"{i['name']}")
-        lines.append(f"  {i['qty']} × {_fmt(i['price'])} = {_fmt(i['line_total'])} {cur}")
+        lines.append(f"  {_fmt(i['qty'])} {i.get('unit') or 'قطعة'}"
+                     f" × {_fmt(i['price'])} = {_fmt(i['line_total'])} {cur}")
+        if i.get("discount_amount"):
+            lines.append(f"  خصم صنف: -{_fmt(i['discount_amount'])} {cur}")
     if data.get("status") == SALE_CANCELLED:
         lines.append("*** فاتورة ملغاة ***")
     lines.append("-" * 32)
     if data.get("discount_amount"):
         lines.append(f"قبل الخصم: {_fmt(data['subtotal'])} {cur}")
         lines.append(f"الخصم: -{_fmt(data['discount_amount'])} {cur}")
+    if data.get("tax_amount"):
+        lines.append(f"قبل الضريبة: {_fmt(data['total'] - data['tax_amount'])} {cur}")
+        lines.append(f"ضريبة القيمة المضافة {_fmt(data['tax_rate'])}%: "
+                     f"{_fmt(data['tax_amount'])} {cur}")
+        if data.get("tax_registration"):
+            lines.append(f"رقم التسجيل الضريبي: {data['tax_registration']}")
     lines.append(f"الإجمالي: {_fmt(data['total'])} {cur}")
     for pay in data.get("payments", []):
         lines.append(f"دفع {pay['method']}: {_fmt(pay['amount'])} {cur}")
@@ -1623,7 +2053,7 @@ def receipt_html(data, paper="80"):
     if a4:
         rows = "".join(
             f"<tr><td class='name'>{e(i['name'])}</td>"
-            f"<td class='qty'>{_num(i['qty'])}</td>"
+            f"<td class='qty'>{_num(i['qty'])} {e(i.get('unit') or 'قطعة')}</td>"
             f"<td class='price'>{_num(i['price'])}</td>"
             f"<td class='line'>{_num(i['line_total'])}</td></tr>"
             for i in data["items"])
@@ -1642,7 +2072,7 @@ def receipt_html(data, paper="80"):
     else:
         rows = "".join(
             f"<tr><td class='name' colspan='3'>{e(i['name'])}</td></tr>"
-            f"<tr class='detail'><td class='qty'>عدد {_num(i['qty'])}</td>"
+            f"<tr class='detail'><td class='qty'>عدد {_num(i['qty'])} {e(i.get('unit') or 'قطعة')}</td>"
             f"<td class='price'>سعر {_num(i['price'])}</td>"
             f"<td class='line'>إجمالي {_num(i['line_total'])}</td></tr>"
             for i in data["items"])
@@ -1663,6 +2093,12 @@ def receipt_html(data, paper="80"):
     if data.get("discount_amount"):
         totals += money_row("قبل الخصم", data["subtotal"])
         totals += money_row("الخصم", data["discount_amount"], minus=True)
+    if data.get("tax_amount"):
+        totals += money_row("قبل الضريبة",
+                            data["total"] - data["tax_amount"])
+        totals += money_row(
+            f"ضريبة القيمة المضافة {_fmt(data['tax_rate'])}%",
+            data["tax_amount"])
     totals += money_row("الإجمالي", data["total"], bold=True)
     for pay in data.get("payments", []):
         # amount = tendered (what the customer handed over); change below.
@@ -1840,12 +2276,15 @@ IMPORT_HEADERS = {
     "min_qty": ("حد التنبيه", "min_qty"),
     "expiry_date": ("تاريخ انتهاء الصلاحية", "تاريخ الصلاحية", "الصلاحية",
                     "expiry_date", "expiry"),
+    "unit": ("الوحدة", "unit"),
+    "wholesale_price": ("سعر الجملة", "wholesale_price", "wholesale"),
 }
 IMPORT_TEMPLATE_CSV = (
-    "الاسم,القسم,المقاس,اللون,الباركود,التكلفة,سعر البيع,الكمية,حد التنبيه,"
-    "تاريخ انتهاء الصلاحية\n"
-    "تيشيرت قطن,ملابس,L,أسود,1001,180,350,24,5,\n"
-    "لبن كامل الدسم,ألبان,1 لتر,-,6221001,28,40,50,10,2027-01-15\n")
+    "الاسم,القسم,المقاس,اللون,الباركود,التكلفة,سعر البيع,سعر الجملة,الكمية,"
+    "الوحدة,حد التنبيه,تاريخ انتهاء الصلاحية\n"
+    "تيشيرت قطن,ملابس,L,أسود,1001,180,350,300,24,قطعة,5,\n"
+    "لبن كامل الدسم,ألبان,1 لتر,-,6221001,28,40,35,50,لتر,10,2027-01-15\n"
+    "جبنة قريش,ألبان,-,-,6221002,90,140,120,12.5,كيلو,2,\n")
 
 
 def _xlsx_rows(path):
@@ -1962,12 +2401,20 @@ def parse_product_import(path):
         try:
             cost = float(get("cost") or 0)
             price = float(get("price") or 0)
-            qty = int(float(get("qty") or 0))
-            min_qty = int(float(get("min_qty") or 5))
+            qty = float(get("qty") or 0)
+            min_qty = float(get("min_qty") or 5)
+            wholesale = get("wholesale_price")
+            wholesale = float(wholesale) if wholesale else None
             if cost < 0 or price <= 0 or qty < 0:
+                raise ValueError
+            if wholesale is not None and wholesale <= 0:
                 raise ValueError
         except ValueError:
             errors.append(f"صف {n} ({name}): السعر لازم يكون أكبر من صفر والتكلفة والكمية مش سالبة، اتخطى")
+            continue
+        unit = get("unit") or "قطعة"
+        if unit not in UNITS:
+            errors.append(f"صف {n} ({name}): وحدة «{unit}» غير معروفة، اتخطى")
             continue
         expiry = get("expiry_date")
         try:
@@ -1982,7 +2429,8 @@ def parse_product_import(path):
                      "size": get("size"), "color": get("color"),
                      "barcode": barcode or None, "cost": cost,
                      "price": price, "qty": qty, "min_qty": min_qty,
-                     "expiry_date": expiry, "_row": n})
+                     "expiry_date": expiry, "unit": unit,
+                     "wholesale_price": wholesale, "_row": n})
     return rows, errors
 
 
@@ -2001,20 +2449,22 @@ def import_products(conn, rows, username="admin"):
             if existing:
                 conn.execute(
                     "UPDATE products SET name=?,category=?,size=?,color=?,"
-                    "cost=?,price=?,qty=?,min_qty=?,expiry_date=?,archived=0"
-                    " WHERE id=?",
+                    "cost=?,price=?,qty=?,min_qty=?,expiry_date=?,unit=?,"
+                    "wholesale_price=?,archived=0 WHERE id=?",
                     (r["name"], r["category"], r["size"], r["color"],
                      r["cost"], r["price"], r["qty"], r["min_qty"],
-                     r["expiry_date"], existing["id"]))
+                     r["expiry_date"], r.get("unit") or "قطعة",
+                     r.get("wholesale_price"), existing["id"]))
                 updated += 1
             else:
                 conn.execute(
                     "INSERT INTO products(name,category,size,color,barcode,"
-                    "cost,price,qty,min_qty,expiry_date)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "cost,price,qty,min_qty,expiry_date,unit,wholesale_price)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (r["name"], r["category"], r["size"], r["color"],
                      r["barcode"], r["cost"], r["price"], r["qty"],
-                     r["min_qty"], r["expiry_date"]))
+                     r["min_qty"], r["expiry_date"],
+                     r.get("unit") or "قطعة", r.get("wholesale_price")))
                 added += 1
         except Exception as e:
             errors.append(f"صف {r.get('_row', '?')} ({r['name']}): "
@@ -2023,3 +2473,234 @@ def import_products(conn, rows, username="admin"):
     audit(conn, username, "import_products",
           f"أضاف {added} وحدّث {updated} وأخطاء {len(errors)}")
     return added, updated, errors
+
+
+# ---------- Export (Excel .xlsx / CSV, stdlib only) ----------
+def _export_rows(conn, kind, date_from=None, date_to=None):
+    """(headers, rows) for the accountant: sales/products/debts."""
+    if kind == "products":
+        headers = ["الاسم", "القسم", "المقاس", "اللون", "الباركود",
+                   "التكلفة", "سعر البيع", "سعر الجملة", "الكمية",
+                   "الوحدة", "حد التنبيه", "تاريخ انتهاء الصلاحية"]
+        rows = [[p["name"], p["category"], p["size"], p["color"],
+                 p["barcode"] or "", p["cost"], p["price"],
+                 p["wholesale_price"] or "", p["qty"],
+                 p["unit"] or "قطعة", p["min_qty"],
+                 p["expiry_date"] or ""]
+                for p in list_products(conn)]
+    elif kind == "sales":
+        headers = ["رقم الفاتورة", "اليوم", "العميل", "الكاشير", "الدفع",
+                   "قبل الخصم", "الخصم", "الضريبة", "الإجمالي",
+                   "المدفوع", "الربح", "الحالة"]
+        cond, args = [], []
+        if date_from:
+            cond.append("s.day>=?"); args.append(date_from)
+        if date_to:
+            cond.append("s.day<=?"); args.append(date_to)
+        where = (" WHERE " + " AND ".join(cond)) if cond else ""
+        rows = [[r["id"], r["day"], r["customer"] or "", r["cashier"],
+                 r["payment"], r["subtotal"], r["discount_amount"] or 0,
+                 r["tax_amount"] or 0, r["total"], r["paid"],
+                 r["profit"], r["status"] or SALE_ACTIVE]
+                for r in conn.execute(
+                    "SELECT s.*, c.name customer FROM sales s"
+                    " LEFT JOIN customers c ON c.id=s.customer_id"
+                    + where + " ORDER BY s.id", args)]
+    elif kind == "customer_debts":
+        headers = ["العميل", "الموبايل", "المديونية", "حد الائتمان",
+                   "آخر حركة", "أقدم دين (يوم)"]
+        rows = [[d["name"], d["phone"] or "", d["balance"],
+                 d["credit_limit"] if d["credit_limit"] is not None else "",
+                 d["last_movement"] or "",
+                 d["oldest_age_days"] if d["oldest_age_days"] is not None
+                 else ""]
+                for d in list_debts(conn) if d["balance"] > 0]
+    elif kind == "supplier_debts":
+        headers = ["المورد", "الموبايل", "اللي علينا", "آخر حركة",
+                   "أقدم دين (يوم)"]
+        rows = [[d["name"], d["phone"] or "", d["balance"],
+                 d["last_movement"] or "",
+                 d["oldest_age_days"] if d["oldest_age_days"] is not None
+                 else ""]
+                for d in list_supplier_debts(conn) if d["balance"] > 0]
+    else:
+        raise ValueError("نوع تصدير غير معروف")
+    return headers, rows
+
+
+def _write_xlsx(path, headers, rows):
+    """Minimal .xlsx writer (zip + inline strings), no dependencies."""
+    import html as _html
+    import zipfile
+
+    def cell(ref, value):
+        if isinstance(value, (int, float)):
+            return f'<c r="{ref}"><v>{value}</v></c>'
+        return (f'<c r="{ref}" t="inlineStr"><is><t>'
+                f'{_html.escape(str(value))}</t></is></c>')
+
+    def col_name(i):
+        name = ""
+        i += 1
+        while i:
+            i, rem = divmod(i - 1, 26)
+            name = chr(65 + rem) + name
+        return name
+
+    sheet_rows = []
+    for r, row in enumerate([headers] + rows, start=1):
+        cells = "".join(cell(f"{col_name(c)}{r}", v)
+                        for c, v in enumerate(row))
+        sheet_rows.append(f'<row r="{r}">{cells}</row>')
+    sheet = ('<?xml version="1.0" encoding="UTF-8"?>'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/'
+             'spreadsheetml/2006/main"><sheetData>'
+             + "".join(sheet_rows) + "</sheetData></worksheet>")
+    workbook = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/'
+                'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+                'openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="SISTMAWY" sheetId="1" r:id="rId1"/>'
+                "</sheets></workbook>")
+    rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/'
+            'package/2006/relationships"><Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            'relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>")
+    wb_rels = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<Relationships xmlns="http://schemas.openxmlformats.org/'
+               'package/2006/relationships"><Relationship Id="rId1" '
+               'Type="http://schemas.openxmlformats.org/officeDocument/'
+               '2006/relationships/worksheet" '
+               'Target="worksheets/sheet1.xml"/></Relationships>')
+    content_types = ('<?xml version="1.0" encoding="UTF-8"?>'
+                     '<Types xmlns="http://schemas.openxmlformats.org/'
+                     'package/2006/content-types">'
+                     '<Default Extension="rels" ContentType="application/'
+                     'vnd.openxmlformats-package.relationships+xml"/>'
+                     '<Default Extension="xml" ContentType="application/xml"/>'
+                     '<Override PartName="/xl/workbook.xml" ContentType='
+                     '"application/vnd.openxmlformats-officedocument.'
+                     'spreadsheetml.sheet.main+xml"/>'
+                     '<Override PartName="/xl/worksheets/sheet1.xml" '
+                     'ContentType="application/vnd.openxmlformats-'
+                     'officedocument.spreadsheetml.worksheet+xml"/></Types>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("xl/workbook.xml", workbook)
+        z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+
+
+def export_data(conn, kind, path, date_from=None, date_to=None,
+                username="admin"):
+    """Export sales/products/debts to .xlsx or .csv for the accountant."""
+    from . import license as _license
+    status = _license.license_status(conn)
+    if not _license.feature_allowed(status, "export"):
+        raise ValueError("التصدير للإكسل من مميزات الباقة الاحترافية")
+    headers, rows = _export_rows(conn, kind, date_from, date_to)
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        _write_xlsx(path, headers, rows)
+    elif ext == ".csv":
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            writer.writerows(rows)
+    else:
+        raise ValueError("التصدير لازم يكون xlsx أو csv")
+    audit(conn, username, "export", f"{kind} -> {path} ({len(rows)} صف)")
+    return len(rows)
+
+
+# ---------- Barcode labels (Code 39) ----------
+_CODE39 = {
+    "0": "nnnwwnwnn", "1": "wnnwnnnnw", "2": "nnwwnnnnw", "3": "wnwwnnnnn",
+    "4": "nnnwwnnnw", "5": "wnnwwnnnn", "6": "nnwwwnnnn", "7": "nnnwnnwnw",
+    "8": "wnnwnnwnn", "9": "nnwwnnwnn", "A": "wnnnnwnnw", "B": "nnwnnwnnw",
+    "C": "wnwnnwnnn", "D": "nnnnwwnnw", "E": "wnnnwwnnn", "F": "nnwnwwnnn",
+    "G": "nnnnnwwnw", "H": "wnnnnwwnn", "I": "nnwnnwwnn", "J": "nnnnwwwnn",
+    "K": "wnnnnnnww", "L": "nnwnnnnww", "M": "wnwnnnnwn", "N": "nnnnwnnww",
+    "O": "wnnnwnnwn", "P": "nnwnwnnwn", "Q": "nnnnnnwww", "R": "wnnnnnwwn",
+    "S": "nnwnnnwwn", "T": "nnnnwnwwn", "U": "wwnnnnnnw", "V": "nwwnnnnnw",
+    "W": "wwwnnnnnn", "X": "nwnnwnnnw", "Y": "wwnnwnnnn", "Z": "nwwnwnnnn",
+    "-": "nwnnnnwnw", ".": "wwnnnnwnn", " ": "nwwnnnwnn", "*": "nwnnwnwnn",
+}
+
+
+def barcode_bars(code):
+    """Code 39 bar widths as [(is_bar, width_units)] incl. start/stop."""
+    code = (code or "").strip().upper()
+    if not code or any(ch not in _CODE39 for ch in code):
+        raise ValueError(
+            "الباركود للملصق لازم يكون أرقام أو حروف إنجليزية أو - أو .")
+    bars = []
+    for ch in "*" + code + "*":
+        for i, w in enumerate(_CODE39[ch]):
+            bars.append((i % 2 == 0, 3 if w == "w" else 1))
+        bars.append((False, 1))
+    return bars
+
+
+def label_html(conn, product, copies=1, show_price=True):
+    """Printable barcode labels: shop, name, price, bars, code."""
+    import html as _html
+    e = _html.escape
+    code = (product.get("barcode") or "").strip()
+    if not code:
+        raise ValueError("المنتج ده ملوش باركود. ضيف باركود الأول "
+                         "عشان تطبع ملصق.")
+    bars = "".join(
+        f"<span style='display:inline-block;height:38px;"
+        f"width:{width * 2}px;background:{'#000' if is_bar else '#fff'}'>"
+        "</span>" for is_bar, width in barcode_bars(code))
+    currency = get_setting(conn, "currency", "ج.م") or "ج.م"
+    shop = e(get_setting(conn, "shop_name", "محلي") or "محلي")
+    price = (f"<div style='font-weight:bold;font-size:13pt'>"
+             f"{_fmt(product['price'])} {e(currency)}</div>"
+             if show_price else "")
+    one = (f"<div style='display:inline-block;text-align:center;"
+           f"border:1px solid #ccc;padding:6px 10px;margin:4px;"
+           f"font-family:Cairo,Segoe UI,sans-serif'>"
+           f"<div style='font-size:9pt'>{shop}</div>"
+           f"<div style='font-weight:bold'>{e(product['name'])}</div>"
+           f"{price}<div dir='ltr'>{bars}</div>"
+           f"<div dir='ltr' style='letter-spacing:2px'>{e(code)}</div></div>")
+    return ("<html dir='rtl'><head><meta charset='utf-8'></head><body>"
+            + one * max(1, int(copies)) + "</body></html>")
+
+
+# ---------- Update check (only when the user asks) ----------
+UPDATE_REPO = "yossefsamy0/sistmawy"
+
+
+def check_update(conn, opener=None):
+    """Ask GitHub Releases if a newer build exists. User-triggered only,
+    so an offline shop is never disturbed. Returns dict with
+    available/tag/url or raises ValueError in Arabic."""
+    import json as _json
+    import urllib.request
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json",
+                      "User-Agent": "SISTMAWY"})
+    try:
+        if opener is None:
+            with urllib.request.urlopen(request, timeout=10) as resp:
+                data = _json.loads(resp.read().decode("utf-8"))
+        else:
+            data = opener(url)
+    except Exception:
+        raise ValueError("مش قادر أوصل لGitHub دلوقتي. اتأكد من النت "
+                         "وحاول تاني، البرنامج شغال عادي من غير تحديث.")
+    tag = data.get("tag_name", "")
+    current = get_setting(conn, "installed_release_tag", "")
+    return {"available": bool(tag) and tag != current, "tag": tag,
+            "name": data.get("name", tag),
+            "url": data.get("html_url",
+                            f"https://github.com/{UPDATE_REPO}/releases"),
+            "current": current or paths.APP_VERSION}
